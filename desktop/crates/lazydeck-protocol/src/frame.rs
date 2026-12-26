@@ -457,4 +457,32 @@ mod tests {
         assert_eq!(parsed.audio_inputs, vec!["Mic A".to_string()]);
         assert!(parsed.audio_input_devices.is_empty());
     }
+
+    #[tokio::test]
+    async fn rejects_unknown_types_and_invalid_binary_lengths() {
+        let mut unknown = Cursor::new(vec![0xff, 0, 0]);
+        let error = read_frame(&mut unknown).await.unwrap_err();
+        assert!(matches!(error, ProtocolError::UnknownMsgType(0xff)));
+
+        let error = decode_payload(MsgType::Ping, &[1, 2]).unwrap_err();
+        assert!(matches!(
+            error,
+            ProtocolError::InvalidBinaryLength {
+                msg_type: 0x04,
+                expected: 8,
+                actual: 2
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_json_payloads_over_wire_limit() {
+        let frame = Frame::KeyText(KeyTextPayload {
+            text: "x".repeat(MAX_PAYLOAD_LEN),
+        });
+        assert!(matches!(
+            encode_frame(&frame),
+            Err(ProtocolError::PayloadTooLarge(_))
+        ));
+    }
 }

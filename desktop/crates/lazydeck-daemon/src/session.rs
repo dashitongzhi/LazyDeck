@@ -16,12 +16,22 @@ use tracing::{debug, info, warn};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(6);
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_IN_FLIGHT_SESSIONS: usize = 64;
 static ACTIVE_SESSIONS: AtomicUsize = AtomicUsize::new(0);
+static IN_FLIGHT_SESSIONS: AtomicUsize = AtomicUsize::new(0);
 
 static LEGACY_SESSIONS: AtomicUsize = AtomicUsize::new(0);
 
 struct SessionCounterGuard {
     legacy: bool,
+}
+
+struct InFlightGuard;
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT_SESSIONS.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 impl Drop for SessionCounterGuard {
     fn drop(&mut self) {
@@ -74,6 +84,16 @@ pub async fn handle_session(
 ) {
     let channel = conn.channel.as_str();
     let peer = conn.peer_label.clone();
+    let in_flight = IN_FLIGHT_SESSIONS.fetch_add(1, Ordering::Relaxed) + 1;
+    if in_flight > MAX_IN_FLIGHT_SESSIONS {
+        IN_FLIGHT_SESSIONS.fetch_sub(1, Ordering::Relaxed);
+        warn!(channel, peer = %peer, limit = MAX_IN_FLIGHT_SESSIONS, "session rejected at connection limit");
+        if let Some(tx) = conn.on_close.take() {
+            let _ = tx.send(());
+        }
+        return;
+    }
+    let _in_flight_guard = InFlightGuard;
     info!(channel, peer = %peer, "session connected, starting auth handshake");
 
     if let Err(err) = run_session(&mut conn, input, &mut config_rx, &host_name).await {

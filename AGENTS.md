@@ -13,6 +13,8 @@
    cd desktop && ./target/release/lazydeck-daemon --validate
    ```
 
+校验还会拒绝 `server.lan_port` 与 `server.usb_mobile_port` 为 0 或互相重复的配置，避免服务监听到随机端口或让 USB/LAN 入口冲突。快捷键 `id` 以 `__` 开头的名称保留给内置手势，不能用于自定义动作。
+
 ## 支持的动作类型（`action.type`）
 
 - `open_url`：`{ type: open_url, url: "https://..." }`

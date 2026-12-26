@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../protocol/models.dart';
@@ -41,6 +42,10 @@ class LazyDeckController extends ChangeNotifier {
   static const _kDeckTab = 'cp_selected_tab_v1';
   static const _kSavedDevices = 'cp_saved_devices_v1';
   static const _kImeHeight = 'cp_ime_height_v1';
+  static const _kSecureToken = 'lazydeck.token.v1';
+  static const _kSecureSavedDevices = 'lazydeck.saved_devices.v1';
+
+  static final FlutterSecureStorage _secureStorage = FlutterSecureStorage();
 
   late final LazyDeckClient _client;
 
@@ -292,7 +297,12 @@ class LazyDeckController extends ChangeNotifier {
     host = prefs.getString(_kHost) ?? '';
     lanPort = prefs.getInt(_kLanPort) ?? 19420;
     usbPort = prefs.getInt(_kUsbPort) ?? 19421;
-    token = prefs.getString(_kToken) ?? '';
+    token = await _readSecure(_kSecureToken) ?? prefs.getString(_kToken) ?? '';
+    if (token.isNotEmpty && prefs.containsKey(_kToken)) {
+      if (await _writeSecure(_kSecureToken, token)) {
+        await prefs.remove(_kToken);
+      }
+    }
     hostName = prefs.getString(_kHostName) ?? 'MacBook';
     targetOs = prefs.getString(_kTargetOs) ?? 'macos';
     final modeIdx = prefs.getInt(_kMode) ?? 0;
@@ -346,8 +356,7 @@ class LazyDeckController extends ChangeNotifier {
           notifyListeners();
           // Preserve spoken text when iOS finishes an utterance automatically
           if (wasRecording && !cancelled && finalText.isNotEmpty) {
-            _client.sendText(finalText);
-            _emitToast('已发送：$finalText');
+            _deliverVoiceText(finalText);
           }
         }
       }, onError: (_) {});
@@ -375,7 +384,9 @@ class LazyDeckController extends ChangeNotifier {
       } catch (_) {}
     }
 
-    final rawDevices = prefs.getString(_kSavedDevices);
+    final rawDevices =
+        await _readSecure(_kSecureSavedDevices) ??
+        prefs.getString(_kSavedDevices);
     if (rawDevices != null && rawDevices.isNotEmpty) {
       try {
         final list = (jsonDecode(rawDevices) as List<dynamic>)
@@ -384,6 +395,12 @@ class LazyDeckController extends ChangeNotifier {
             .where((d) => d.token.isNotEmpty)
             .toList();
         savedDevices = list;
+        if (await _writeSecure(
+          _kSecureSavedDevices,
+          jsonEncode(list.map((e) => e.toJson()).toList()),
+        )) {
+          await prefs.remove(_kSavedDevices);
+        }
       } catch (_) {}
     }
 
@@ -418,10 +435,12 @@ class LazyDeckController extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_kHostName, hostName);
     await prefs.setString(_kTargetOs, targetOs);
-    await prefs.setString(
-      _kSavedDevices,
-      jsonEncode(updated.map((e) => e.toJson()).toList()),
-    );
+    final encoded = jsonEncode(updated.map((e) => e.toJson()).toList());
+    if (await _writeSecure(_kSecureSavedDevices, encoded)) {
+      await prefs.remove(_kSavedDevices);
+    } else {
+      await prefs.setString(_kSavedDevices, encoded);
+    }
   }
 
   Future<void> selectSavedDevice(PairingInfo device) async {
@@ -454,14 +473,17 @@ class LazyDeckController extends ChangeNotifier {
       groups = const [];
       macAudioInputs = const [];
       audioInputDevices = const [];
+      await _deleteSecure(_kSecureToken);
       for (final key in [_kHost, _kHostName, _kToken]) {
         await prefs.remove(key);
       }
     }
-    await prefs.setString(
-      _kSavedDevices,
-      jsonEncode(savedDevices.map((e) => e.toJson()).toList()),
-    );
+    final encoded = jsonEncode(savedDevices.map((e) => e.toJson()).toList());
+    if (await _writeSecure(_kSecureSavedDevices, encoded)) {
+      await prefs.remove(_kSavedDevices);
+    } else {
+      await prefs.setString(_kSavedDevices, encoded);
+    }
     notifyListeners();
   }
 
@@ -540,7 +562,11 @@ class LazyDeckController extends ChangeNotifier {
     await prefs.setString(_kHost, this.host);
     await prefs.setInt(_kLanPort, this.lanPort);
     await prefs.setInt(_kUsbPort, this.usbPort);
-    await prefs.setString(_kToken, this.token);
+    if (await _writeSecure(_kSecureToken, this.token)) {
+      await prefs.remove(_kToken);
+    } else {
+      await prefs.setString(_kToken, this.token);
+    }
     await prefs.setInt(_kMode, this.mode.index);
     await _upsertCurrentDevice();
     notifyListeners();
@@ -554,6 +580,29 @@ class LazyDeckController extends ChangeNotifier {
       token: this.token,
       mode: this.mode,
     );
+  }
+
+  static Future<String?> _readSecure(String key) async {
+    try {
+      return await _secureStorage.read(key: key);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<bool> _writeSecure(String key, String value) async {
+    try {
+      await _secureStorage.write(key: key, value: value);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> _deleteSecure(String key) async {
+    try {
+      await _secureStorage.delete(key: key);
+    } catch (_) {}
   }
 
   Future<void> updateTouchpadSettings({
@@ -604,7 +653,7 @@ class LazyDeckController extends ChangeNotifier {
   }
 
   Future<void> setSelectedDeckTab(int index) async {
-    final next = index.clamp(0, 16);
+    final next = index.clamp(0, 64);
     if (selectedDeckTab == next) return;
     selectedDeckTab = next;
     final prefs = await SharedPreferences.getInstance();
@@ -685,8 +734,7 @@ class LazyDeckController extends ChangeNotifier {
       final text = await _speechMethod.invokeMethod<String>('stop') ?? '';
       final trimmed = (text.trim().isNotEmpty ? text : previewFallback).trim();
       if (trimmed.isNotEmpty && trimmed != '正在聆听…再点一次发送') {
-        sendText(trimmed);
-        _emitToast('已发送：$trimmed');
+        _deliverVoiceText(trimmed);
       }
     } else {
       if (_phoneVoiceStarting) return;
@@ -708,8 +756,7 @@ class LazyDeckController extends ChangeNotifier {
         final text = await _speechMethod.invokeMethod<String>('stop') ?? '';
         final trimmed = text.trim();
         if (trimmed.isNotEmpty && trimmed != '正在聆听…再点一次发送') {
-          sendText(trimmed);
-          _emitToast('已发送：$trimmed');
+          _deliverVoiceText(trimmed);
         }
         return;
       }
@@ -817,6 +864,17 @@ class LazyDeckController extends ChangeNotifier {
     sendText(text);
     final preview = text.length > 18 ? '${text.substring(0, 18)}…' : text;
     _emitToast('已粘贴到 Mac：$preview');
+  }
+
+  void _deliverVoiceText(String text) {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) return;
+    if (!isConnected) {
+      _emitToast('连接已断开，语音结果未发送', isError: true);
+      return;
+    }
+    sendText(trimmed);
+    _emitToast('已发送：$trimmed');
   }
 
   static const int _maxTextChunkUtf8Bytes = 48000;

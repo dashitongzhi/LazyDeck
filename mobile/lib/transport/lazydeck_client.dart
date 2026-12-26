@@ -175,7 +175,8 @@ class LazyDeckClient {
       _mode == ConnectionMode.auto || _mode == ConnectionMode.autoBle;
   bool get _usb => _auto || _mode == ConnectionMode.usbOnly;
   bool get _lan =>
-      (_auto || _mode == ConnectionMode.lanOnly) && _addresses.isNotEmpty;
+      (_auto || _mode == ConnectionMode.lanOnly) &&
+      (_addresses.isNotEmpty || Platform.isAndroid);
 
   bool _wanted(String name) =>
       _token.isNotEmpty && !_disposed && !_links.containsKey(name);
@@ -250,7 +251,10 @@ class LazyDeckClient {
         _wanted('AWDL')) {
       _startNative('AWDL');
     }
-    if ((_mode == ConnectionMode.autoBle || _mode == ConnectionMode.bleOnly) &&
+    if (((_mode == ConnectionMode.auto &&
+                (Platform.isIOS || Platform.isAndroid)) ||
+            _mode == ConnectionMode.autoBle ||
+            _mode == ConnectionMode.bleOnly) &&
         _wanted('BLE')) {
       _startNative('BLE');
     }
@@ -412,6 +416,13 @@ class LazyDeckClient {
       ..._discovered.where((e) => e != (addresses.firstOrNull, _lanPort)),
       if (addresses.isNotEmpty) (addresses.first, _lanPort),
     ];
+    if (!usb && choices.isEmpty) {
+      if (epoch == _epoch && _wanted(name)) {
+        _later(name, 1400);
+      }
+      _dialing.remove(name);
+      return;
+    }
     final destination = usb
         ? ('127.0.0.1', _usbPort)
         : name == 'WAN'

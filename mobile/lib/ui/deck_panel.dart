@@ -767,7 +767,11 @@ class _DeckPanelState extends State<DeckPanel> {
   ) {
     final isActive = _activeTileId == tile.actionId;
 
-    return GestureDetector(
+    return Semantics(
+      button: true,
+      label: item.label,
+      hint: '拖动移动键位，点按替换',
+      child: GestureDetector(
       onTap: () => _openReplaceSlotSheet(tile, item),
       // Drag tile onto another same-size slot to swap positions cleanly
       onPanStart: (_) {
@@ -874,6 +878,7 @@ class _DeckPanelState extends State<DeckPanel> {
             ),
           ),
         ],
+      ),
       ),
     );
   }
@@ -1250,7 +1255,12 @@ class _MagicKeycapState extends State<_MagicKeycap> {
     final isLarge = widget.w >= 2 && widget.h >= 2;
     final opacity = widget.enabled ? 1.0 : 0.42;
 
-    return GestureDetector(
+    return Semantics(
+      button: true,
+      enabled: widget.enabled,
+      label: widget.item.label,
+      hint: widget.holdToTrigger ? '按住以持续触发' : null,
+      child: GestureDetector(
       onTapDown: widget.enabled
           ? (_) {
               setState(() => _pressed = true);
@@ -1468,6 +1478,7 @@ class _MagicKeycapState extends State<_MagicKeycap> {
           ),
         ),
       ),
+      ),
     );
   }
 }
@@ -1502,7 +1513,12 @@ class _MacFunctionKeyState extends State<_MacFunctionKey> {
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
+    return Semantics(
+      button: true,
+      enabled: widget.enabled,
+      label: widget.label,
+      onTap: widget.enabled ? widget.onTap : null,
+      child: GestureDetector(
       onTapDown: widget.enabled ? (_) => setState(() => _down = true) : null,
       onTapUp: widget.enabled
           ? (_) {
@@ -1612,6 +1628,7 @@ class _MacFunctionKeyState extends State<_MacFunctionKey> {
             ),
           ),
         ),
+      ),
       ),
     );
   }

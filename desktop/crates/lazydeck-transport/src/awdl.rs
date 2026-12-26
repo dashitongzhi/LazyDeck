@@ -53,9 +53,5 @@ fn find_awdl_bridge_binary() -> Option<PathBuf> {
             }
         }
     }
-    let fallback = PathBuf::from("target/release/lazydeck-awdl-bridge");
-    if fallback.exists() {
-        return Some(fallback);
-    }
     None
 }

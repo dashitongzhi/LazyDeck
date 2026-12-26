@@ -13,6 +13,7 @@ class LazyDeckStatusBar extends StatelessWidget {
   final VoidCallback onOpenSettings;
   final VoidCallback onOpenEditor;
   final VoidCallback onOpenTextInput;
+  final VoidCallback onPasteClipboard;
 
   const LazyDeckStatusBar({
     super.key,
@@ -22,6 +23,7 @@ class LazyDeckStatusBar extends StatelessWidget {
     required this.onOpenSettings,
     required this.onOpenEditor,
     required this.onOpenTextInput,
+    required this.onPasteClipboard,
   });
 
   @override
@@ -142,6 +144,15 @@ class LazyDeckStatusBar extends StatelessWidget {
                 },
               ),
               const SizedBox(width: 6),
+              _HeaderIconButton(
+                icon: lc.LucideIcons.clipboard,
+                tooltip: '粘贴 iPhone 剪贴板到电脑',
+                onTap: () {
+                  HapticFeedback.selectionClick();
+                  onPasteClipboard();
+                },
+              ),
+              const SizedBox(width: 6),
             ],
             if (controller.groups.isNotEmpty) ...[
               _HeaderIconButton(
@@ -209,7 +220,9 @@ class _HeaderIconButton extends StatelessWidget {
             child: Icon(
               icon,
               size: 14.5,
-              color: active ? LazyDeckColors.appleBlue : LazyDeckColors.textSecondary,
+              color: active
+                  ? LazyDeckColors.appleBlue
+                  : LazyDeckColors.textSecondary,
             ),
           ),
         ),

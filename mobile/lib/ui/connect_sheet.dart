@@ -311,8 +311,10 @@ class _ConnectSheetState extends State<ConnectSheet> {
                       Expanded(
                         child: GestureDetector(
                           onTap: () async {
-                            await widget.controller.selectSavedDevice(d);
-                            if (context.mounted) Navigator.of(context).pop();
+                          await widget.controller.selectSavedDevice(d);
+                          if (context.mounted) {
+                            Navigator.of(context).pop();
+                          }
                           },
                           behavior: HitTestBehavior.opaque,
                           child: Column(
@@ -375,14 +377,14 @@ class _ConnectSheetState extends State<ConnectSheet> {
             const SizedBox(height: 12),
             _sectionTitle('连接通道'),
             const SizedBox(height: 8),
-            Row(
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
               children: [
                 _modeChip(ConnectionMode.auto, '自动'),
-                const SizedBox(width: 6),
+                _modeChip(ConnectionMode.autoBle, '自动 + 蓝牙'),
                 _modeChip(ConnectionMode.usbOnly, '仅 USB'),
-                const SizedBox(width: 6),
                 _modeChip(ConnectionMode.lanOnly, '仅局域网'),
-                const SizedBox(width: 6),
                 _modeChip(ConnectionMode.bleOnly, '仅蓝牙'),
               ],
             ),
@@ -392,7 +394,7 @@ class _ConnectSheetState extends State<ConnectSheet> {
                 ConnectionMode.bleOnly =>
                   '需在 Mac 控制中心开启「蓝牙备用通道 (BLE)」后使用。',
                 ConnectionMode.auto || ConnectionMode.autoBle =>
-                  '优先 USB 有线，其次局域网无线直连。',
+                  '优先 USB 和局域网，找不到时自动尝试蓝牙备用通道。',
                 ConnectionMode.usbOnly => '使用数据线连接电脑，首次插线请在 iPhone 上点击信任此电脑。',
                 ConnectionMode.lanOnly => '直连 Mac 局域网（支持普通 Wi-Fi 或 Tailscale）。',
               },

@@ -32,15 +32,24 @@ struct Cli {
     no_qr: bool,
 
     /// Emit only a binary-text QR matrix from an existing config and exit
-    #[arg(long, conflicts_with_all = ["validate", "no_qr", "network_info"])]
+    #[arg(
+        long,
+        conflicts_with_all = ["validate", "no_qr", "network_info", "control_info"]
+    )]
     pairing_qr_only: bool,
 
     /// Print detected LAN IP, ports, and host name as JSON (without token) and exit
-    #[arg(long, conflicts_with_all = ["validate", "no_qr", "pairing_qr_only"])]
+    #[arg(
+        long,
+        conflicts_with_all = ["validate", "no_qr", "pairing_qr_only", "control_info"]
+    )]
     network_info: bool,
 
     /// Safe settings and shortcut summaries for the local control center.
-    #[arg(long, conflicts_with_all=["validate","pairing_qr_only","network_info"])]
+    #[arg(
+        long,
+        conflicts_with_all = ["validate", "pairing_qr_only", "network_info"]
+    )]
     control_info: bool,
 
     /// Disable USB usbmuxd watcher
@@ -643,6 +652,7 @@ fn print_banner(payload: &PairingPayload<'_>, show_qr: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::error::ErrorKind;
 
     #[test]
     fn prefers_en0_private_ip_over_clash_tun_and_tailscale() {
@@ -694,5 +704,17 @@ mod tests {
             pick_best_lan_ipv4(&ifaces),
             Some(Ipv4Addr::new(192, 168, 1, 88))
         );
+    }
+
+    #[test]
+    fn helper_modes_are_mutually_exclusive() {
+        for args in [
+            ["lazydeck-daemon", "--network-info", "--control-info"],
+            ["lazydeck-daemon", "--pairing-qr-only", "--control-info"],
+            ["lazydeck-daemon", "--pairing-qr-only", "--no-qr"],
+        ] {
+            let err = Cli::try_parse_from(args).expect_err("conflicting helper flags accepted");
+            assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+        }
     }
 }

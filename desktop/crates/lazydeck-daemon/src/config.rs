@@ -235,7 +235,10 @@ fn replace_auth_token_in_yaml(raw: &str, token: &str) -> Option<String> {
     let mut out = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
-        let is_top_level = !line.starts_with(' ') && !line.starts_with('\t') && !trimmed.is_empty() && !trimmed.starts_with('#');
+        let is_top_level = !line.starts_with(' ')
+            && !line.starts_with('\t')
+            && !trimmed.is_empty()
+            && !trimmed.starts_with('#');
         if is_top_level {
             let key = trimmed.split('#').next().unwrap_or("").trim();
             in_auth = key == "auth:";
@@ -300,6 +303,23 @@ fn write_config_atomic_secure(path: &Path, content: &str) -> Result<()> {
 }
 
 pub fn validate_config(cfg: &AppConfig) -> Result<()> {
+    let token = cfg.auth.token.trim();
+    anyhow::ensure!(
+        token.is_empty() || (token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())),
+        "auth.token must be empty or a 64-character hexadecimal value"
+    );
+    anyhow::ensure!(
+        cfg.server.lan_port != 0,
+        "server.lan_port must be between 1 and 65535"
+    );
+    anyhow::ensure!(
+        cfg.server.usb_mobile_port != 0,
+        "server.usb_mobile_port must be between 1 and 65535"
+    );
+    anyhow::ensure!(
+        cfg.server.lan_port != cfg.server.usb_mobile_port,
+        "server.lan_port and server.usb_mobile_port must be different"
+    );
     anyhow::ensure!(
         cfg.touchpad.default_sensitivity.is_finite() && cfg.touchpad.default_sensitivity > 0.0,
         "touchpad.default_sensitivity must be a positive finite number"
@@ -321,6 +341,11 @@ pub fn validate_config(cfg: &AppConfig) -> Result<()> {
         );
         for item in &group.items {
             anyhow::ensure!(!item.id.trim().is_empty(), "action id cannot be empty");
+            anyhow::ensure!(
+                !item.id.starts_with("__"),
+                "action id {} is reserved for built-in gestures",
+                item.id
+            );
             anyhow::ensure!(
                 action_ids.insert(item.id.clone()),
                 "duplicate action id: {}",
@@ -491,6 +516,35 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_ports_and_reserved_action_ids() {
+        let mut cfg = AppConfig {
+            groups: vec![ActionGroup {
+                id: "g".into(),
+                name: "G".into(),
+                items: vec![item("__gesture_spotlight")],
+            }],
+            ..Default::default()
+        };
+        assert!(validate_config(&cfg).is_err());
+
+        cfg.groups[0].items[0].id = "normal".into();
+        cfg.server.lan_port = 0;
+        assert!(validate_config(&cfg).is_err());
+
+        cfg.server.lan_port = cfg.server.usb_mobile_port;
+        assert!(validate_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn rejects_weak_auth_tokens() {
+        let mut cfg = AppConfig::default();
+        cfg.auth.token = "secret".into();
+        assert!(validate_config(&cfg).is_err());
+        cfg.auth.token = "a".repeat(64);
+        assert!(validate_config(&cfg).is_ok());
     }
 
     #[test]

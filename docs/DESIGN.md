@@ -170,7 +170,7 @@ flowchart TB
 
 ---
 
-## 5. 统一通信协议设计（Protocol v1）
+## 5. 统一通信协议设计（Protocol v2）
 
 为了同时适配 **TCP 流式通道（LAN / USB / AWDL）** 与 **短包通道（BLE GATT）**，设计极简定长帧头 + 紧凑二进制高频包 + JSON 控制包：
 
@@ -184,13 +184,14 @@ flowchart TB
 
 - 最大单帧 64KB（足够容纳上百个快捷按钮的 `CONFIG_SYNC`）。
 - 鼠标移动帧总长仅 **7 字节**（1B 类型 + 2B 长度 + 2B `dx` + 2B `dy`），零 JSON 序列化/反序列化开销。
+- v2 完成鉴权后，外层使用 `0xFE` 记录包装明文帧。记录长度沿用明文 payload 长度，密文额外包含 16 字节 AES-256-GCM tag。两端用会话上下文和单调递增序号生成 12 字节 nonce，避免配对 Token 直接作为数据加密密钥。
 
 ### 5.2 消息类型清单
 
 | `MsgType` | 名称 | 方向 | 编码 | Payload 结构与说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `0x01` | `AUTH_CHALLENGE` | Desktop → Mobile | JSON | `{"nonce":"<32B hex>","proto":1,"host":"MacBook-Pro","os":"macos"}` |
-| `0x02` | `AUTH_RESPONSE` | Mobile → Desktop | JSON | `{"hmac":"HMAC-SHA256(token, nonce)","client":"iPhone"}` |
+| `0x01` | `AUTH_CHALLENGE` | Desktop → Mobile | JSON | `{"nonce":"<32B hex>","proto":2,"host":"MacBook-Pro","os":"macos"}` |
+| `0x02` | `AUTH_RESPONSE` | Mobile → Desktop | JSON | `{"client_nonce":"<32B hex>","hmac":"HMAC-SHA256(token, LD2:auth:context)","client":"iPhone"}` |
 | `0x03` | `AUTH_RESULT` | Desktop → Mobile | JSON | `{"ok":true}` 或 `{"ok":false,"error":"invalid_token"}`（失败立即断连） |
 | `0x04` | `PING` | 双向 | Binary | `timestamp_ms: u64 LE`（8B），用于保活与 UI 实时 RTT 展示 |
 | `0x05` | `PONG` | 双向 | Binary | 原样回显 `timestamp_ms: u64 LE`（8B） |
@@ -205,9 +206,10 @@ flowchart TB
 ### 5.3 安全鉴权流程
 
 1. 电脑端首次启动若 `config.yaml` 未配置 `auth.token`，自动生成 32 字节随机十六进制 Token 并写入配置文件（或打印到终端供扫码）。
-2. 任意通道建立连接后，电脑端立即下发 `0x01 AUTH_CHALLENGE`（含一次性随机 `nonce`），并启动 5 秒超时定时器。
-3. 手机端使用预共享 Token 计算 `HMAC-SHA256(token, nonce)` 回复 `0x02 AUTH_RESPONSE`。
-4. 电脑端恒定时间比对（防时序攻击）；通过后回复 `0x03 AUTH_RESULT(ok=true)` 并立刻推送 `0x06 CONFIG_SYNC`。未鉴权前丢弃一切输入/动作报文。
+2. 任意通道建立连接后，电脑端立即下发 `0x01 AUTH_CHALLENGE`（含一次性随机 `nonce` 和 `proto: 2`），并启动 6 秒超时定时器。
+3. 手机端生成独立的 32 字节 `client_nonce`，使用 `HMAC-SHA256(token, "LD2:auth:<server_nonce>:<client_nonce>")` 回复 `0x02 AUTH_RESPONSE`。
+4. 电脑端恒定时间比对（防时序攻击），通过后回复 `0x03 AUTH_RESULT(ok=true)`，然后所有后续帧切换为 AES-256-GCM 记录。记录密钥按方向和会话上下文派生，nonce 使用单调序列。未鉴权前丢弃一切输入/动作报文。
+5. 没有 `client_nonce` 的 v1 客户端只允许在手机尚未把该配对标记为 v2 时使用明文兼容通道。首次成功 v2 后，手机拒绝同一 Token 的 v1 回退。
 
 ---
 

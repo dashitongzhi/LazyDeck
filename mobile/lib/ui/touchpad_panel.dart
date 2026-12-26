@@ -663,7 +663,12 @@ class _TouchpadPanelState extends State<TouchpadPanel> {
     return LayoutBuilder(
       builder: (context, constraints) {
         _padSize = constraints.biggest;
-        return Listener(
+        return Semantics(
+          container: true,
+          enabled: widget.isConnected,
+          label: '触控板',
+          hint: '单指移动光标，双指滚动，三指切换窗口，四指显示桌面',
+          child: Listener(
           behavior: HitTestBehavior.opaque,
           onPointerDown: _onPointerDown,
           onPointerMove: _onPointerMove,
@@ -831,6 +836,7 @@ class _TouchpadPanelState extends State<TouchpadPanel> {
                 ),
               ],
             ),
+          ),
           ),
         );
       },

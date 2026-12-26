@@ -181,11 +181,7 @@ async fn run_device_connector(
     mobile_port: u16,
     tx: mpsc::Sender<IncomingConnection>,
 ) {
-    let short_serial = if serial.len() > 8 {
-        &serial[..8]
-    } else {
-        &serial
-    };
+    let short_serial: String = serial.chars().take(8).collect();
 
     loop {
         match open_usb_tunnel(device_id, mobile_port).await {

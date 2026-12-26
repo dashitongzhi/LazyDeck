@@ -76,6 +76,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    if (Platform.isIOS) {
+      unawaited(_nativeKbdMethod.invokeMethod<void>('close').catchError((_) {}));
+    }
     _nativeKbdSub?.cancel();
     widget.controller.removeListener(_onControllerUpdate);
     WidgetsBinding.instance.removeObserver(this);
@@ -147,6 +150,15 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (state == AppLifecycleState.resumed) {
       WakelockPlus.enable();
       widget.controller.onAppResumed();
+    } else {
+      _closeVirtualKeyboard();
+      if (widget.controller.isVoiceActive) {
+        if (widget.controller.voiceSource == VoiceInputSource.phoneMic) {
+          unawaited(widget.controller.cancelPhoneMicVoice());
+        } else {
+          widget.controller.endVoiceHold();
+        }
+      }
     }
   }
 
@@ -210,6 +222,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   void _closeVirtualKeyboard() {
     _liveKbdFocus.unfocus();
+    if (Platform.isIOS) {
+      unawaited(_nativeKbdMethod.invokeMethod<void>('close').catchError((_) {}));
+    }
     if (_keyboardOverlayOpen) {
       setState(() => _keyboardOverlayOpen = false);
     }
@@ -339,6 +354,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     onOpenSettings: _openSettings,
                     onOpenEditor: _toggleEditMode,
                     onOpenTextInput: _openTextInputSheet,
+                    onPasteClipboard: widget.controller.sendClipboardToMac,
                   ),
                   if (widget.controller.isPhoneVoiceRecording)
                     Padding(

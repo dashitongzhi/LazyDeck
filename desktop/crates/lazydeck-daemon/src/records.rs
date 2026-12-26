@@ -55,6 +55,8 @@ impl Records {
             .cipher
             .decrypt(Nonce::from_slice(&nonce), bytes.as_slice())
             .map_err(|_| anyhow::anyhow!("record authentication"))?;
+        ensure!(plain.len() >= 3, "encrypted record is truncated");
+        ensure!(plain.len() == size + 3, "encrypted record length mismatch");
         ensure!(u16::from_le_bytes([plain[1], plain[2]]) as usize == size);
         Ok(read_frame(&mut plain.as_slice()).await?)
     }
