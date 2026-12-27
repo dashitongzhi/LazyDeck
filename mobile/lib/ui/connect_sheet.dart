@@ -393,8 +393,9 @@ class _ConnectSheetState extends State<ConnectSheet> {
               switch (_mode) {
                 ConnectionMode.bleOnly =>
                   '需在 Mac 控制中心开启「蓝牙备用通道 (BLE)」后使用。',
-                ConnectionMode.auto || ConnectionMode.autoBle =>
-                  '优先 USB 和局域网，找不到时自动尝试蓝牙备用通道。',
+                ConnectionMode.auto => '优先 USB 有线，其次局域网与 AWDL 无线直连。',
+                ConnectionMode.autoBle =>
+                  '优先 USB 与局域网，同时启用蓝牙 (BLE) 备用通道。',
                 ConnectionMode.usbOnly => '使用数据线连接电脑，首次插线请在 iPhone 上点击信任此电脑。',
                 ConnectionMode.lanOnly => '直连 Mac 局域网（支持普通 Wi-Fi 或 Tailscale）。',
               },

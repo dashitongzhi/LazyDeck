@@ -150,7 +150,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (state == AppLifecycleState.resumed) {
       WakelockPlus.enable();
       widget.controller.onAppResumed();
-    } else {
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
       _closeVirtualKeyboard();
       if (widget.controller.isVoiceActive) {
         if (widget.controller.voiceSource == VoiceInputSource.phoneMic) {

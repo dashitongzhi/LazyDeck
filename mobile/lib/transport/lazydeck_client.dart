@@ -251,10 +251,7 @@ class LazyDeckClient {
         _wanted('AWDL')) {
       _startNative('AWDL');
     }
-    if (((_mode == ConnectionMode.auto &&
-                (Platform.isIOS || Platform.isAndroid)) ||
-            _mode == ConnectionMode.autoBle ||
-            _mode == ConnectionMode.bleOnly) &&
+    if ((_mode == ConnectionMode.autoBle || _mode == ConnectionMode.bleOnly) &&
         _wanted('BLE')) {
       _startNative('BLE');
     }
@@ -363,8 +360,11 @@ class LazyDeckClient {
       _usbServer = server;
       server.listen(
         (socket) {
+          unawaited(socket.done.catchError((_) {}));
           if (epoch != _epoch || _links.containsKey('USB')) {
-            socket.destroy();
+            try {
+              socket.destroy();
+            } catch (_) {}
             return;
           }
           _attach('USB', socket);
@@ -542,6 +542,9 @@ class LazyDeckClient {
       onStatusChanged(ConnectionStatus.authenticating, name, '正在验证 $name');
     }
     l.timeout = Timer(const Duration(seconds: 5), () => _lost(l));
+    if (socket != null) {
+      unawaited(socket.done.catchError((_) {}));
+    }
     try {
       socket?.setOption(SocketOption.tcpNoDelay, true);
     } on SocketException {

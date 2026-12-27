@@ -395,11 +395,13 @@ class LazyDeckController extends ChangeNotifier {
             .where((d) => d.token.isNotEmpty)
             .toList();
         savedDevices = list;
-        if (await _writeSecure(
-          _kSecureSavedDevices,
-          jsonEncode(list.map((e) => e.toJson()).toList()),
-        )) {
-          await prefs.remove(_kSavedDevices);
+        if (prefs.containsKey(_kSavedDevices)) {
+          if (await _writeSecure(
+            _kSecureSavedDevices,
+            jsonEncode(list.map((e) => e.toJson()).toList()),
+          )) {
+            await prefs.remove(_kSavedDevices);
+          }
         }
       } catch (_) {}
     }
