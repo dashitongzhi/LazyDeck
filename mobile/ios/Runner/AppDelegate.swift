@@ -245,7 +245,12 @@ final class SpeechChannelHandler: NSObject, FlutterStreamHandler {
   private var eventSink: FlutterEventSink?
   private var latestText: String = ""
   private var isRecording: Bool = false
+  private var sessionActive = false
+  private var tapInstalled = false
   private var sessionToken: UInt64 = 0
+  private var manualStopCompletion: ((String) -> Void)?
+  private var manualStopWorkItem: DispatchWorkItem?
+  private let manualStopTimeout: TimeInterval = 0.35
 
   func register(with messenger: FlutterBinaryMessenger) {
     let method = FlutterMethodChannel(name: "com.kral.lazydeck/speech", binaryMessenger: messenger)
@@ -256,8 +261,7 @@ final class SpeechChannelHandler: NSObject, FlutterStreamHandler {
         let localeId = (call.arguments as? String) ?? "zh-CN"
         self.requestAndStart(localeId: localeId, result: result)
       case "stop":
-        let text = self.stopRecording(cancelled: false)
-        result(text)
+        self.requestManualStop { text in result(text) }
       case "cancel":
         _ = self.stopRecording(cancelled: true)
         result("")
@@ -281,6 +285,9 @@ final class SpeechChannelHandler: NSObject, FlutterStreamHandler {
   }
 
   private func requestAndStart(localeId: String, result: @escaping FlutterResult) {
+    // A cancellation or a newer request invalidates pending permission callbacks.
+    sessionToken &+= 1
+    let requestToken = sessionToken
     SFSpeechRecognizer.requestAuthorization { [weak self] authStatus in
       guard authStatus == .authorized else {
         DispatchQueue.main.async { result(false) }
@@ -288,7 +295,7 @@ final class SpeechChannelHandler: NSObject, FlutterStreamHandler {
       }
       AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
         DispatchQueue.main.async {
-          guard granted, let self = self else {
+          guard granted, let self, self.sessionToken == requestToken else {
             result(false)
             return
           }
@@ -310,8 +317,9 @@ final class SpeechChannelHandler: NSObject, FlutterStreamHandler {
 
     do {
       let session = AVAudioSession.sharedInstance()
-      try session.setCategory(.record, mode: .measurement, options: .duckOthers)
-      try session.setActive(true, options: .notifyOthersOnDeactivation)
+      try session.setCategory(.record, mode: .measurement)
+      try session.setActive(true)
+      sessionActive = true
 
       let req = SFSpeechAudioBufferRecognitionRequest()
       req.shouldReportPartialResults = true
@@ -326,10 +334,10 @@ final class SpeechChannelHandler: NSObject, FlutterStreamHandler {
         _ = stopRecording(cancelled: true, notify: false)
         return false
       }
-      inputNode.removeTap(onBus: 0)
       inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
         req.append(buffer)
       }
+      tapInstalled = true
 
       audioEngine.prepare()
       try audioEngine.start()
@@ -343,12 +351,16 @@ final class SpeechChannelHandler: NSObject, FlutterStreamHandler {
           if let res = res {
             self.latestText = res.bestTranscription.formattedString
             self.emit(["type": "partial", "text": self.latestText, "final": res.isFinal])
-            if res.isFinal && self.isRecording {
+            if res.isFinal && self.manualStopCompletion != nil {
+              self.finishManualStop()
+            } else if res.isFinal && self.isRecording {
               _ = self.stopRecording(cancelled: false)
               return
             }
           }
-          if err != nil && self.isRecording {
+          if err != nil && self.manualStopCompletion != nil {
+            self.finishManualStop()
+          } else if err != nil && self.isRecording {
             _ = self.stopRecording(cancelled: false)
           }
         }
@@ -361,25 +373,78 @@ final class SpeechChannelHandler: NSObject, FlutterStreamHandler {
     }
   }
 
+  // A manual stop needs to let Speech return its final transcription. The
+  // audio engine and tap stop immediately, while the recognizer gets a short
+  // window to deliver the final result. Cancellation still uses the immediate
+  // path below and invalidates callbacks at once.
+  private func requestManualStop(completion: @escaping (String) -> Void) {
+    guard sessionActive else {
+      completion(latestText)
+      return
+    }
+    if let previous = manualStopCompletion {
+      previous(latestText)
+    }
+    manualStopCompletion = completion
+    manualStopWorkItem?.cancel()
+    isRecording = false
+    audioEngine.stop()
+    if tapInstalled {
+      audioEngine.inputNode.removeTap(onBus: 0)
+      tapInstalled = false
+    }
+    recognitionRequest?.endAudio()
+    let work = DispatchWorkItem { [weak self] in self?.finishManualStop() }
+    manualStopWorkItem = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + manualStopTimeout, execute: work)
+  }
+
+  private func finishManualStop() {
+    guard let completion = manualStopCompletion else { return }
+    manualStopCompletion = nil
+    manualStopWorkItem?.cancel()
+    manualStopWorkItem = nil
+    sessionToken &+= 1
+    let text = latestText
+    recognitionTask?.cancel()
+    recognitionTask = nil
+    recognitionRequest = nil
+    sessionActive = false
+    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    emit(["type": "stopped", "text": text, "cancelled": false])
+    completion(text)
+  }
+
   private func stopRecording(cancelled: Bool, notify: Bool = true) -> String {
+    let pendingCompletion = manualStopCompletion
+    manualStopCompletion = nil
+    manualStopWorkItem?.cancel()
+    manualStopWorkItem = nil
     sessionToken &+= 1
     let finalOut = cancelled ? "" : latestText
-    if isRecording {
-      isRecording = false
+    // Engine startup can fail after the audio session or input tap is active.
+    let wasRecording = isRecording
+    isRecording = false
+    if sessionActive {
+      sessionActive = false
       audioEngine.stop()
-      audioEngine.inputNode.removeTap(onBus: 0)
+      if tapInstalled {
+        audioEngine.inputNode.removeTap(onBus: 0)
+        tapInstalled = false
+      }
       recognitionRequest?.endAudio()
       recognitionTask?.cancel()
       recognitionRequest = nil
       recognitionTask = nil
       try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-      if notify {
+      if notify && wasRecording {
         emit(["type": "stopped", "text": finalOut, "cancelled": cancelled])
       }
     }
     if cancelled {
       latestText = ""
     }
+    pendingCompletion?(finalOut)
     return finalOut
   }
 

@@ -139,12 +139,43 @@ class PairingInfo {
     );
   }
 
+  String? validationError({bool requireHost = false}) {
+    if (port < 1 || port > 65535 || usbPort < 1 || usbPort > 65535) {
+      return '端口号需在 1 到 65535 之间';
+    }
+    if (port == usbPort) return '局域网端口和 USB 端口不能相同';
+    if (!RegExp(r'^[a-fA-F0-9]{64}$').hasMatch(token.trim())) {
+      return '配对 Token 应为 64 位十六进制字符';
+    }
+    final addresses = host.trim().split(',');
+    if (host.trim().isEmpty) {
+      if (requireHost) return '请填写电脑地址';
+    } else if (addresses.length > 2 ||
+        addresses.any(
+          (s) => s.trim().isEmpty || s.trim().contains(RegExp(r'\s')),
+        )) {
+      return '请填写电脑地址，可用逗号添加一个备用地址';
+    }
+    return null;
+  }
+
+  factory PairingInfo.fromQr(Map<String, dynamic> json) {
+    if ((json.containsKey('port') && json['port'] is! int) ||
+        (json.containsKey('usbPort') && json['usbPort'] is! int)) {
+      throw const FormatException('配对端口必须是整数');
+    }
+    final info = PairingInfo.fromJson(json);
+    final error = info.validationError(requireHost: true);
+    if (error != null) throw FormatException(error);
+    return info;
+  }
+
   Map<String, dynamic> toJson() => {
-        'host': host,
-        'port': port,
-        'usbPort': usbPort,
-        'token': token,
-        'name': name,
-        'os': os,
-      };
+    'host': host,
+    'port': port,
+    'usbPort': usbPort,
+    'token': token,
+    'name': name,
+    'os': os,
+  };
 }

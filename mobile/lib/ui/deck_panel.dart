@@ -1044,7 +1044,7 @@ class _DeckPanelState extends State<DeckPanel> {
   Widget _buildEmptyState() {
     final paired = widget.controller.token.isNotEmpty;
     return Center(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.symmetric(horizontal: 28),
         child: Container(
           padding: const EdgeInsets.all(22),
@@ -1402,6 +1402,18 @@ class _MagicKeycapState extends State<_MagicKeycap> {
                         scale;
                     final gap = (isLarge ? 8.5 : 6.5) * scale;
 
+                    // In a compact split, keep the icon accessible without
+                    // clipping a second row of text below the keycap.
+                    if (!isWide && box.maxHeight < 36) {
+                      return FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: buildLazyDeckIcon(
+                          widget.item.icon,
+                          size: iconSize,
+                          color: _pressed ? LazyDeckColors.appleBlue : LazyDeckColors.onKeycap,
+                        ),
+                      );
+                    }
                     return Padding(
                       padding: const EdgeInsets.fromLTRB(6, 0, 6, 1),
                       child: isWide

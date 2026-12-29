@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use lazydeck_protocol::{generate_token_hex, ActionItemDto, ConfigGroupDto, ConfigSyncPayload};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -55,8 +55,12 @@ impl Default for ServerConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AuthConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "trim_token")]
     pub token: String,
+}
+
+fn trim_token<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    String::deserialize(deserializer).map(|token| token.trim().to_owned())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,14 +170,36 @@ impl ConfigSnapshot {
         audio_inputs: Vec<String>,
         audio_input_devices: Vec<lazydeck_protocol::AudioInputDeviceDto>,
     ) -> ConfigSyncPayload {
+        let mut sync = self.config.public_config(self.version);
+        sync.audio_inputs = audio_inputs;
+        sync.audio_input_devices = audio_input_devices;
+        // Device lists are discovered after validation. A large list must not
+        // prevent the user from connecting or receiving their shortcuts.
+        if !fits_frame(&sync) {
+            warn!("audio metadata exceeds frame limit, omitting device details");
+            sync.audio_input_devices.clear();
+            if !fits_frame(&sync) {
+                sync.audio_inputs.clear();
+            }
+        }
+        sync
+    }
+}
+
+fn fits_frame(payload: &ConfigSyncPayload) -> bool {
+    serde_json::to_vec(payload)
+        .is_ok_and(|bytes| bytes.len() <= lazydeck_protocol::frame::MAX_PAYLOAD_LEN)
+}
+
+impl AppConfig {
+    fn public_config(&self, version: u64) -> ConfigSyncPayload {
         ConfigSyncPayload {
-            version: self.version,
-            default_sensitivity: self.config.touchpad.default_sensitivity,
-            natural_scroll: self.config.touchpad.natural_scroll,
-            audio_inputs,
-            audio_input_devices,
+            version,
+            default_sensitivity: self.touchpad.default_sensitivity,
+            natural_scroll: self.touchpad.natural_scroll,
+            audio_inputs: Vec::new(),
+            audio_input_devices: Vec::new(),
             groups: self
-                .config
                 .groups
                 .iter()
                 .map(|g| ConfigGroupDto {
@@ -195,6 +221,21 @@ impl ConfigSnapshot {
     }
 }
 
+/// A save-in-progress must not publish a default, empty deck. YAML error
+/// messages can include the offending value, including secrets or commands.
+pub fn parse_config(raw: &str) -> Result<AppConfig> {
+    serde_yaml::from_str::<Option<AppConfig>>(raw)
+        .map_err(|err| match err.location() {
+            Some(pos) => anyhow::anyhow!(
+                "invalid YAML at line {}, column {}",
+                pos.line(),
+                pos.column()
+            ),
+            None => anyhow::anyhow!("invalid YAML"),
+        })?
+        .context("configuration is empty")
+}
+
 /// Load config from `path`, creating it from the bundled example if missing,
 /// and auto-generating a strong pre-shared token when `auth.token` is empty.
 pub fn load_or_init_config(path: &Path) -> Result<AppConfig> {
@@ -211,16 +252,18 @@ pub fn load_or_init_config(path: &Path) -> Result<AppConfig> {
 
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read config at {}", path.display()))?;
-    let mut cfg: AppConfig = serde_yaml::from_str(&raw)
-        .with_context(|| format!("invalid YAML in {}", path.display()))?;
+    let mut cfg =
+        parse_config(&raw).with_context(|| format!("invalid YAML in {}", path.display()))?;
     validate_config(&cfg).with_context(|| format!("invalid config in {}", path.display()))?;
 
     if cfg.auth.token.trim().is_empty() {
         let token = generate_token_hex();
         cfg.auth.token = token.clone();
         // Replace empty token line inside the `auth:` section when possible so comments are preserved
-        let updated = replace_auth_token_in_yaml(&raw, &token)
-            .unwrap_or_else(|| serde_yaml::to_string(&cfg).unwrap_or_else(|_| raw.clone()));
+        let updated = match replace_auth_token_in_yaml(&raw, &token) {
+            Some(updated) => updated,
+            None => serde_yaml::to_string(&cfg)?,
+        };
         write_config_atomic_secure(path, &updated)
             .with_context(|| format!("failed to persist generated token to {}", path.display()))?;
         info!(path = %path.display(), "generated and saved new pre-shared token");
@@ -250,7 +293,11 @@ fn replace_auth_token_in_yaml(raw: &str, token: &str) -> Option<String> {
                 if val.is_empty() {
                     let indent_len = line.len() - line.trim_start().len();
                     let indent = &line[..indent_len];
-                    out.push(format!("{}token: \"{}\"", indent, token));
+                    let comment = trimmed
+                        .split_once('#')
+                        .map(|(_, text)| format!(" #{text}"))
+                        .unwrap_or_default();
+                    out.push(format!("{indent}token: \"{token}\"{comment}"));
                     replaced = true;
                     continue;
                 }
@@ -263,42 +310,38 @@ fn replace_auth_token_in_yaml(raw: &str, token: &str) -> Option<String> {
         if raw.ends_with('\n') {
             joined.push('\n');
         }
-        Some(joined)
+        // Only accept the edit if it changed the actual auth field.
+        let parsed: AppConfig = serde_yaml::from_str(&joined).ok()?;
+        (parsed.auth.token == token).then_some(joined)
     } else {
         None
     }
 }
 
 fn write_config_atomic_secure(path: &Path, content: &str) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("config.yaml");
-    let tmp_path = parent.join(format!(".{}.{}.tmp", file_name, std::process::id()));
-
+    use std::io::Write;
+    // The tray and the CLI can share a file via a relative symlink. Rename
+    // beside its target, leaving the link in place for subsequent reloads.
+    let target = std::fs::canonicalize(path)?;
+    let tmp_path = target.with_file_name(format!(".lazydeck-{}.tmp", generate_token_hex()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp_path)?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
+        options.mode(0o600);
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&tmp_path, content)?;
+    let mut file = options.open(&tmp_path)?;
+    let result = (|| {
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, target)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
     }
-
-    std::fs::rename(&tmp_path, path)?;
+    result?;
     Ok(())
 }
 
@@ -359,6 +402,11 @@ pub fn validate_config(cfg: &AppConfig) -> Result<()> {
             validate_action(&item.action, 0).with_context(|| format!("action {}", item.id))?;
         }
     }
+    // Use the longest possible version so a later hot reload still fits.
+    anyhow::ensure!(
+        fits_frame(&cfg.public_config(u64::MAX)),
+        "shortcut configuration exceeds 65535 bytes after JSON encoding"
+    );
     Ok(())
 }
 
@@ -457,7 +505,7 @@ pub fn spawn_config_watcher(path: PathBuf, tx: watch::Sender<Arc<ConfigSnapshot>
 
             match std::fs::read_to_string(&path)
                 .with_context(|| format!("read {}", path.display()))
-                .and_then(|s| serde_yaml::from_str::<AppConfig>(&s).context("parse YAML"))
+                .and_then(|s| parse_config(&s))
             {
                 Ok(mut new_cfg) => {
                     if let Err(err) = validate_config(&new_cfg) {
@@ -503,6 +551,72 @@ mod tests {
                 keys: vec!["cmd".into(), "k".into()],
             },
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn initializes_shared_config_without_replacing_symlink() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("lazydeck-{}", generate_token_hex()));
+        std::fs::create_dir(&dir).unwrap();
+        let target = dir.join("desktop.yaml");
+        let link = dir.join("tray.yaml");
+        std::fs::write(&target, "auth:\n  token: \"\" # keep this comment\n").unwrap();
+        symlink("desktop.yaml", &link).unwrap();
+        let cfg = load_or_init_config(&link).unwrap();
+        let linked = link.is_symlink();
+        let raw = std::fs::read_to_string(&target).unwrap();
+        let saved: AppConfig = serde_yaml::from_str(&raw).unwrap();
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(linked);
+        assert!(raw.contains("# keep this comment"));
+        assert!(!saved.auth.token.is_empty() && saved.auth.token == cfg.auth.token);
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn pairing_uses_same_trimmed_token_as_phone() {
+        let raw = format!("auth:\n  token: \"  {}  \"\n", generate_token_hex());
+        let cfg: AppConfig = serde_yaml::from_str(&raw).unwrap();
+        validate_config(&cfg).unwrap();
+        assert_eq!(cfg.auth.token.len(), 64);
+    }
+
+    #[test]
+    fn rejects_config_that_cannot_fit_on_the_wire() {
+        let mut action = item("big");
+        action.label = "图".repeat(22_000);
+        let cfg = AppConfig {
+            groups: vec![ActionGroup {
+                id: "group".into(),
+                name: "Test".into(),
+                items: vec![action],
+            }],
+            ..Default::default()
+        };
+        assert!(validate_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn excessive_audio_metadata_does_not_break_config_sync() {
+        let cfg: AppConfig = serde_yaml::from_str(DEFAULT_CONFIG_YAML).unwrap();
+        let snapshot = ConfigSnapshot::from_config(1, cfg);
+        let payload = snapshot.to_sync_payload(vec!["音".repeat(22_000)], vec![]);
+        assert!(!payload.groups.is_empty());
+        assert!(
+            lazydeck_protocol::encode_frame(&lazydeck_protocol::Frame::ConfigSync(payload)).is_ok()
+        );
+    }
+
+    #[test]
+    fn incomplete_saves_are_rejected_without_echoing_config_values() {
+        for raw in ["", "# editing", "---\n", "null"] {
+            assert!(parse_config(raw).is_err());
+        }
+        assert!(parse_config("groups: []").is_ok());
+        let error = parse_config("server: { lan_port: redaction-check }").unwrap_err();
+        assert!(!error.to_string().contains("redaction-check"));
     }
 
     #[test]

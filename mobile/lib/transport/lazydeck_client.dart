@@ -645,7 +645,7 @@ class LazyDeckClient {
                   if (!l.legacy &&
                       endpoint != null &&
                       _discovered.contains(endpoint) &&
-                      (_addresses.first != endpoint.$1 ||
+                      (_addresses.firstOrNull != endpoint.$1 ||
                           _lanPort != endpoint.$2)) {
                     final backup = _addresses.reversed
                         .where((e) => e != endpoint.$1)
@@ -895,7 +895,21 @@ class LazyDeckClient {
 
   void sendText(String text) {
     if (!_authenticated || text.isEmpty) return;
-    _sendRaw(encodeJsonFrame(MsgType.keyText, {'text': text}));
+    // JSON can escape one UTF-16 code unit as six ASCII bytes (e.g. \u0000).
+    // Bound the encoded frame even for control characters and unpaired surrogates.
+    const maxUnits = (maxFramePayloadLen - '{"text":""}'.length) ~/ 6;
+    for (var start = 0; start < text.length;) {
+      var end = (start + maxUnits).clamp(0, text.length);
+      if (end < text.length &&
+          (text.codeUnitAt(end - 1) & 0xfc00) == 0xd800 &&
+          (text.codeUnitAt(end) & 0xfc00) == 0xdc00) {
+        end--;
+      }
+      _sendRaw(
+        encodeJsonFrame(MsgType.keyText, {'text': text.substring(start, end)}),
+      );
+      start = end;
+    }
   }
 }
 

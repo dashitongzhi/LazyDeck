@@ -92,10 +92,10 @@ struct PairingPayload<'a> {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let cfg = if cli.validate {
-        let bytes = std::fs::read(&cli.config)
+        let raw = std::fs::read_to_string(&cli.config)
             .map_err(|e| anyhow::anyhow!("failed to read {}: {}", cli.config.display(), e))?;
-        let cfg: config::AppConfig = serde_yaml::from_slice(&bytes)
-            .map_err(|e| anyhow::anyhow!("invalid YAML in {}: {}", cli.config.display(), e))?;
+        let cfg = config::parse_config(&raw)
+            .map_err(|e| anyhow::anyhow!("{}: {}", cli.config.display(), e))?;
         config::validate_config(&cfg)?;
         cfg
     } else if cli.pairing_qr_only || cli.network_info || cli.control_info {

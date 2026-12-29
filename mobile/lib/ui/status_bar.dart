@@ -97,34 +97,39 @@ class LazyDeckStatusBar extends StatelessWidget {
                           ),
                         ),
                         const SizedBox(width: 6),
-                        ValueListenableBuilder<int?>(
-                          valueListenable: controller.rttNotifier,
-                          builder: (_, rtt, _) {
-                            final subtitle = switch (controller.status) {
-                              ConnectionStatus.connected =>
-                                rtt != null
-                                    ? '${controller.activeChannelLabel} · $rtt ms'
-                                    : controller.activeChannelLabel,
-                              ConnectionStatus.listening =>
-                                controller.statusDetail.contains('唤醒')
-                                    ? '唤醒重连中'
-                                    : '等待连接',
-                              ConnectionStatus.connecting ||
-                              ConnectionStatus.authenticating => '连接中',
-                              ConnectionStatus.disconnected =>
-                                controller.token.isEmpty ? '扫码配对' : '未连接',
-                            };
-                            return Text(
-                              subtitle,
-                              style: TextStyle(
-                                color: LazyDeckColors.textSecondary,
-                                fontSize: 11,
-                                fontFeatures: const [
-                                  FontFeature.tabularFigures(),
-                                ],
-                              ),
-                            );
-                          },
+                        Flexible(
+                          flex: 2,
+                          child: ValueListenableBuilder<int?>(
+                            valueListenable: controller.rttNotifier,
+                            builder: (_, rtt, _) {
+                              final subtitle = switch (controller.status) {
+                                ConnectionStatus.connected =>
+                                  rtt != null
+                                      ? '${controller.activeChannelLabel} · $rtt ms'
+                                      : controller.activeChannelLabel,
+                                ConnectionStatus.listening =>
+                                  controller.statusDetail.contains('唤醒')
+                                      ? '唤醒重连中'
+                                      : '等待连接',
+                                ConnectionStatus.connecting ||
+                                ConnectionStatus.authenticating => '连接中',
+                                ConnectionStatus.disconnected =>
+                                  controller.token.isEmpty ? '扫码配对' : '未连接',
+                              };
+                              return Text(
+                                subtitle,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: LazyDeckColors.textSecondary,
+                                  fontSize: 11,
+                                  fontFeatures: const [
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                ),
+                              );
+                            },
+                          ),
                         ),
                       ],
                     ),

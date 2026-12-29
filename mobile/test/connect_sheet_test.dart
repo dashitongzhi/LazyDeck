@@ -1,0 +1,87 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:lazydeck/app/state.dart';
+import 'package:lazydeck/protocol/models.dart';
+import 'package:lazydeck/protocol/records.dart';
+import 'package:lazydeck/transport/lazydeck_client.dart';
+import 'package:lazydeck/ui/connect_sheet.dart';
+import 'package:shadcn_ui/shadcn_ui.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+void main() {
+  test('only valid computer pairing codes can replace a pairing', () {
+    final valid = <String, dynamic>{
+      'host': 'mac.local,100.64.0.2',
+      'token': clientNonce(),
+    };
+    expect(PairingInfo.fromQr(valid).port, 19420);
+    for (final invalid in [
+      {'host': ''},
+      {'token': 'invalid'},
+      {'port': 0},
+      {'port': 19421},
+      {'port': 19420.5},
+      {'usbPort': 65536},
+      {'host': ', ,'},
+    ]) {
+      expect(
+        () => PairingInfo.fromQr({...valid, ...invalid}),
+        throwsFormatException,
+      );
+    }
+  });
+
+  Future<LazyDeckController> showSheet(WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    tester.view.physicalSize = const Size(375, 812);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final controller = LazyDeckController();
+    addTearDown(controller.dispose);
+    await tester.pumpWidget(
+      ShadApp(
+        home: Scaffold(body: ConnectSheet(controller: controller)),
+      ),
+    );
+    await tester.pumpAndSettle();
+    return controller;
+  }
+
+  testWidgets('connection sheet lays out all modes with a single selection', (
+    tester,
+  ) async {
+    final controller = await showSheet(tester);
+    expect(tester.takeException(), isNull);
+    final mode = find.text('自动 + 蓝牙');
+    await tester.ensureVisible(mode);
+    await tester.pumpAndSettle();
+    await tester.tap(mode);
+    await tester.pumpAndSettle();
+    expect(controller.mode, ConnectionMode.autoBle);
+    TextStyle style(String label) =>
+        tester.widget<Text>(find.text(label)).style!;
+    expect(style('自动').color, style('仅 USB').color);
+    expect(style('自动').color, isNot(style('自动 + 蓝牙').color));
+    await tester.tap(find.text('自动'));
+    await tester.pumpAndSettle();
+    expect(controller.mode, ConnectionMode.auto);
+  });
+
+  testWidgets('equal ports are rejected before changing the saved computer', (
+    tester,
+  ) async {
+    final controller = await showSheet(tester);
+    final inputs = find.byType(EditableText);
+    await tester.enterText(inputs.at(3), clientNonce());
+    await tester.enterText(inputs.at(4), '19420');
+    final save = find.text('保存并连接');
+    await tester.ensureVisible(save);
+    await tester.pumpAndSettle();
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(controller.token.isEmpty, isTrue);
+    expect(controller.savedDevices, isEmpty);
+    expect(find.textContaining('不能相同'), findsOneWidget);
+  });
+}

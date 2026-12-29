@@ -8,6 +8,7 @@ use lazydeck_protocol::{
     PROTOCOL_VERSION,
 };
 use lazydeck_transport::IncomingConnection;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,10 +18,31 @@ use tracing::{debug, info, warn};
 const AUTH_TIMEOUT: Duration = Duration::from_secs(6);
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_IN_FLIGHT_SESSIONS: usize = 64;
+// Input is read only while there is room for the frames that are waiting
+// behind a slow native paste.  Stopping reads applies transport backpressure
+// instead of disconnecting the client or growing an unbounded in-memory queue.
+const MAX_QUEUED_INPUT: usize = 512;
+const MAX_QUEUED_INPUT_BYTES: usize = 8 * 1024 * 1024;
 static ACTIVE_SESSIONS: AtomicUsize = AtomicUsize::new(0);
 static IN_FLIGHT_SESSIONS: AtomicUsize = AtomicUsize::new(0);
 
 static LEGACY_SESSIONS: AtomicUsize = AtomicUsize::new(0);
+
+struct PasteCancellationGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for PasteCancellationGuard {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn queued_input_bytes(frame: &Frame) -> usize {
+    match frame {
+        Frame::KeyText(payload) => payload.text.len(),
+        Frame::ActionTrigger(payload) => payload.id.len() + std::mem::size_of::<u32>(),
+        _ => 16,
+    }
+}
 
 struct SessionCounterGuard {
     legacy: bool,
@@ -64,6 +86,78 @@ impl Drop for HeldButtons<'_> {
             let _ = self.input.send_media("voice_hold_up");
         }
     }
+}
+
+impl HeldButtons<'_> {
+    async fn trigger(&mut self, id: &str, snapshot: &ConfigSnapshot) -> Result<()> {
+        let hotkey = |keys: &[&str]| {
+            self.input
+                .send_hotkey(&keys.iter().map(|key| (*key).to_owned()).collect::<Vec<_>>())
+        };
+        match id {
+            "__gesture_mission_control" => self.input.send_media("mission_control"),
+            "__gesture_app_expose" => self.input.send_media("app_expose"),
+            "__gesture_show_desktop" => self.input.send_media("show_desktop"),
+            "__gesture_space_left" | "__gesture_space_right" => {
+                let arrow = id.trim_start_matches("__gesture_space_");
+                if cfg!(windows) {
+                    hotkey(&["win", "ctrl", arrow])
+                } else {
+                    hotkey(&["ctrl", arrow])
+                }
+            }
+            "__gesture_zoom_in" => hotkey(&["mod", "="]),
+            "__gesture_zoom_out" => hotkey(&["mod", "-"]),
+            "__gesture_lookup" | "__gesture_spotlight" if cfg!(windows) => hotkey(&["win", "s"]),
+            "__gesture_lookup" => hotkey(&["ctrl", "cmd", "d"]),
+            "__gesture_spotlight" => hotkey(&["cmd", "space"]),
+            "__key_esc" | "__key_return" | "__key_backspace" | "__key_space" | "__key_tab"
+            | "__key_capslock" | "__key_up" | "__key_down" | "__key_left" | "__key_right" => {
+                hotkey(&[id.trim_start_matches("__key_")])
+            }
+            "__voice_hold_down" | "__voice_hold_up" => {
+                let down = id == "__voice_hold_down";
+                if down != self.voice_held {
+                    self.input.send_media(if down {
+                        "voice_hold_down"
+                    } else {
+                        "voice_hold_up"
+                    })?;
+                    self.voice_held = down;
+                }
+                Ok(())
+            }
+            _ if id.starts_with("__hk:") => {
+                let keys = id["__hk:".len()..]
+                    .split('+')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                self.input.send_hotkey(&keys)
+            }
+            _ => {
+                let spec = snapshot
+                    .action_index
+                    .get(id)
+                    .ok_or_else(|| anyhow::anyhow!("unknown action id: {id}"))?;
+                execute_action(id, spec, self.input).await
+            }
+        }
+    }
+}
+
+fn config_frame(snapshot: &ConfigSnapshot, input: &dyn InputBackend) -> Frame {
+    Frame::ConfigSync(
+        snapshot.to_sync_payload(
+            input.list_audio_inputs(),
+            input
+                .list_audio_input_devices()
+                .into_iter()
+                .map(|d| d.to_protocol())
+                .collect(),
+        ),
+    )
 }
 
 pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -206,17 +300,9 @@ async fn run_session(
     if initial_snap.config.auth.token != current_token {
         anyhow::bail!("auth token rotated during handshake");
     }
-    let initial_sync = initial_snap.to_sync_payload(
-        input.list_audio_inputs(),
-        input
-            .list_audio_input_devices()
-            .into_iter()
-            .map(|d| d.to_protocol())
-            .collect(),
-    );
-    outbound
-        .send(&mut conn.stream, &Frame::ConfigSync(initial_sync))
-        .await?;
+    let initial_sync = config_frame(&initial_snap, input.as_ref().as_ref());
+    outbound.send(&mut conn.stream, &initial_sync).await?;
+    drop(initial_snap);
 
     let mut held = HeldButtons {
         input: input.as_ref().as_ref(),
@@ -228,12 +314,44 @@ async fn run_session(
     let mut next_frame = Box::pin(inbound.receive(&mut reader));
     let idle_sleep = tokio::time::sleep(SESSION_IDLE_TIMEOUT);
     tokio::pin!(idle_sleep);
+    // A paste can take several seconds at the native keyboard's pacing.
+    // Keep servicing heartbeats and reloads while preserving input order.
+    // Only one native paste may run at a time.  Starting one blocking task per
+    // frame would let later text overtake earlier text and would make the
+    // queue limit ineffective.  A cancellation flag also prevents chunks
+    // after a disconnected session from reaching the OS.
+    let mut paste = tokio::task::JoinSet::new();
+    let paste_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _paste_cancellation = PasteCancellationGuard(Arc::clone(&paste_cancelled));
+    let mut queued = VecDeque::new();
+    let mut queued_bytes = 0usize;
     loop {
-        tokio::select! {
+        let frame = tokio::select! {
+            Some(result) = paste.join_next(), if !paste.is_empty() => {
+                if let Err(err) = result? {
+                    debug!(?err, "send_text failed");
+                }
+                continue;
+            }
+            _ = std::future::ready(()), if paste.is_empty() && !queued.is_empty() => {
+                idle_sleep.as_mut().reset(tokio::time::Instant::now() + SESSION_IDLE_TIMEOUT);
+                let frame = queued.pop_front().unwrap();
+                queued_bytes = queued_bytes.saturating_sub(queued_input_bytes(&frame));
+                frame
+            }
             _ = &mut idle_sleep => {
                 anyhow::bail!("session idle timeout ({}s)", SESSION_IDLE_TIMEOUT.as_secs());
             }
-            read_res = &mut next_frame => {
+            // When the queue is full, stop polling the stream.  The transport
+            // then provides bounded backpressure while the existing frames are
+            // drained.  Control frames already read are still handled below,
+            // so heartbeats do not wait behind a paste unless they arrive after
+            // the transport itself has filled.
+            read_res = &mut next_frame,
+                if queued.is_empty()
+                    || !paste.is_empty()
+                        && queued.len() < MAX_QUEUED_INPUT
+                        && queued_bytes < MAX_QUEUED_INPUT_BYTES => {
                 drop(next_frame);
                 next_frame = Box::pin(inbound.receive(&mut reader));
                 let Some(frame) = read_res? else {
@@ -241,259 +359,373 @@ async fn run_session(
                 };
                 idle_sleep.as_mut().reset(tokio::time::Instant::now() + SESSION_IDLE_TIMEOUT);
                 match frame {
-                    Frame::MouseMove { dx, dy } => {
-                        if let Err(err) = input.mouse_move(dx, dy) {
-                            debug!(?err, "mouse_move failed");
-                        }
-                    }
-                    Frame::MouseButton { button, action } => {
-                        if let Err(err) = input.mouse_button(button, action) {
-                            debug!(?err, "mouse_button failed");
-                        } else {
-                            held.buttons.retain(|b| *b != button);
-                            if action == MouseButtonAction::Down {
-                                held.buttons.push(button);
-                            }
-                        }
-                    }
-                    Frame::MouseScroll { dx, dy } => {
-                        if let Err(err) = input.mouse_scroll(dx, dy) {
-                            debug!(?err, "mouse_scroll failed");
-                        }
-                    }
                     Frame::Ping(ts) => {
                         outbound.send(&mut writer, &Frame::Pong(ts)).await?;
+                        continue;
                     }
-                    Frame::Pong(_) => {}
-                    Frame::ActionTrigger(req) => {
-                        let result = match req.id.as_str() {
-                            "__gesture_mission_control" => {
-                                match input.send_media("mission_control") {
-                                    Ok(()) => ActionResultPayload { req_id: req.req_id, ok: true, message: String::new() },
-                                    Err(err) => ActionResultPayload { req_id: req.req_id, ok: false, message: err.to_string() },
-                                }
-                            }
-                            "__gesture_app_expose" => {
-                                match input.send_media("app_expose") {
-                                    Ok(()) => ActionResultPayload { req_id: req.req_id, ok: true, message: String::new() },
-                                    Err(err) => ActionResultPayload { req_id: req.req_id, ok: false, message: err.to_string() },
-                                }
-                            }
-                            "__gesture_show_desktop" => {
-                                match input.send_media("show_desktop") {
-                                    Ok(()) => ActionResultPayload { req_id: req.req_id, ok: true, message: String::new() },
-                                    Err(err) => ActionResultPayload { req_id: req.req_id, ok: false, message: err.to_string() },
-                                }
-                            }
-                            "__gesture_space_left" => {
-                                let keys = if cfg!(windows) { vec!["win".into(), "ctrl".into(), "left".into()] } else { vec!["ctrl".into(), "left".into()] };
-                                match input.send_hotkey(&keys) {
-                                    Ok(()) => ActionResultPayload { req_id: req.req_id, ok: true, message: String::new() },
-                                    Err(err) => ActionResultPayload { req_id: req.req_id, ok: false, message: err.to_string() },
-                                }
-                            }
-                            "__gesture_space_right" => {
-                                let keys = if cfg!(windows) { vec!["win".into(), "ctrl".into(), "right".into()] } else { vec!["ctrl".into(), "right".into()] };
-                                match input.send_hotkey(&keys) {
-                                    Ok(()) => ActionResultPayload { req_id: req.req_id, ok: true, message: String::new() },
-                                    Err(err) => ActionResultPayload { req_id: req.req_id, ok: false, message: err.to_string() },
-                                }
-                            }
-                            "__gesture_zoom_in" => {
-                                let keys = vec!["mod".into(), "=".into()];
-                                match input.send_hotkey(&keys) {
-                                    Ok(()) => ActionResultPayload { req_id: req.req_id, ok: true, message: String::new() },
-                                    Err(err) => ActionResultPayload { req_id: req.req_id, ok: false, message: err.to_string() },
-                                }
-                            }
-                            "__gesture_zoom_out" => {
-                                let keys = vec!["mod".into(), "-".into()];
-                                match input.send_hotkey(&keys) {
-                                    Ok(()) => ActionResultPayload { req_id: req.req_id, ok: true, message: String::new() },
-                                    Err(err) => ActionResultPayload { req_id: req.req_id, ok: false, message: err.to_string() },
-                                }
-                            }
-                            "__gesture_lookup" => {
-                                let keys = if cfg!(windows) { vec!["win".into(), "s".into()] } else { vec!["ctrl".into(), "cmd".into(), "d".into()] };
-                                match input.send_hotkey(&keys) {
-                                    Ok(()) => ActionResultPayload { req_id: req.req_id, ok: true, message: String::new() },
-                                    Err(err) => ActionResultPayload { req_id: req.req_id, ok: false, message: err.to_string() },
-                                }
-                            }
-                            "__gesture_spotlight" => {
-                                let keys = if cfg!(windows) { vec!["win".into(), "s".into()] } else { vec!["cmd".into(), "space".into()] };
-                                match input.send_hotkey(&keys) {
-                                    Ok(()) => ActionResultPayload { req_id: req.req_id, ok: true, message: String::new() },
-                                    Err(err) => ActionResultPayload { req_id: req.req_id, ok: false, message: err.to_string() },
-                                }
-                            }
-                            "__key_esc" => {
-                                let keys = vec!["esc".into()];
-                                match input.send_hotkey(&keys) {
-                                    Ok(()) => ActionResultPayload { req_id: req.req_id, ok: true, message: String::new() },
-                                    Err(err) => ActionResultPayload { req_id: req.req_id, ok: false, message: err.to_string() },
-                                }
-                            }
-                            "__key_return" => {
-                                let keys = vec!["return".into()];
-                                match input.send_hotkey(&keys) {
-                                    Ok(()) => ActionResultPayload { req_id: req.req_id, ok: true, message: String::new() },
-                                    Err(err) => ActionResultPayload { req_id: req.req_id, ok: false, message: err.to_string() },
-                                }
-                            }
-                            "__key_backspace" => {
-                                let keys = vec!["backspace".into()];
-                                match input.send_hotkey(&keys) {
-                                    Ok(()) => ActionResultPayload { req_id: req.req_id, ok: true, message: String::new() },
-                                    Err(err) => ActionResultPayload { req_id: req.req_id, ok: false, message: err.to_string() },
-                                }
-                            }
-                            "__key_space" => {
-                                let keys = vec!["space".into()];
-                                match input.send_hotkey(&keys) {
-                                    Ok(()) => ActionResultPayload { req_id: req.req_id, ok: true, message: String::new() },
-                                    Err(err) => ActionResultPayload { req_id: req.req_id, ok: false, message: err.to_string() },
-                                }
-                            }
-                            "__key_tab" => {
-                                let keys = vec!["tab".into()];
-                                match input.send_hotkey(&keys) {
-                                    Ok(()) => ActionResultPayload { req_id: req.req_id, ok: true, message: String::new() },
-                                    Err(err) => ActionResultPayload { req_id: req.req_id, ok: false, message: err.to_string() },
-                                }
-                            }
-                            "__key_capslock" => {
-                                let keys = vec!["capslock".into()];
-                                match input.send_hotkey(&keys) {
-                                    Ok(()) => ActionResultPayload { req_id: req.req_id, ok: true, message: String::new() },
-                                    Err(err) => ActionResultPayload { req_id: req.req_id, ok: false, message: err.to_string() },
-                                }
-                            }
-                            "__key_up" | "__key_down" | "__key_left" | "__key_right" => {
-                                let k = req.id.trim_start_matches("__key_").to_string();
-                                match input.send_hotkey(&[k]) {
-                                    Ok(()) => ActionResultPayload { req_id: req.req_id, ok: true, message: String::new() },
-                                    Err(err) => ActionResultPayload { req_id: req.req_id, ok: false, message: err.to_string() },
-                                }
-                            }
-                            id if id.starts_with("__set_audio_input:") => {
-                                let dev = id.trim_start_matches("__set_audio_input:");
-                                match input.set_audio_input_detailed(dev) {
-                                    Ok(outcome) => {
-                                        if outcome.should_refresh_devices() {
-                                            let sync = config_rx.borrow().to_sync_payload(
-                                                input.list_audio_inputs(),
-                                                input
-                                                    .list_audio_input_devices()
-                                                    .into_iter()
-                                                    .map(|d| d.to_protocol())
-                                                    .collect(),
-                                            );
-                                            outbound.send(&mut writer, &Frame::ConfigSync(sync)).await?;
-                                        }
-                                        ActionResultPayload {
-                                            req_id: req.req_id,
-                                            ok: true,
-                                            message: outcome.message(),
-                                        }
-                                    }
-                                    Err(err) => {
-                                        let sync = config_rx.borrow().to_sync_payload(
-                                            input.list_audio_inputs(),
-                                            input
-                                                .list_audio_input_devices()
-                                                .into_iter()
-                                                .map(|d| d.to_protocol())
-                                                .collect(),
-                                        );
-                                        outbound.send(&mut writer, &Frame::ConfigSync(sync)).await?;
-                                        ActionResultPayload {
-                                            req_id: req.req_id,
-                                            ok: false,
-                                            message: err.to_string(),
-                                        }
-                                    }
-                                }
-                            }
-                            "__voice_hold_down" => {
-                                match input.send_media("voice_hold_down") {
-                                    Ok(()) => {
-                                        held.voice_held = true;
-                                        ActionResultPayload { req_id: req.req_id, ok: true, message: String::new() }
-                                    }
-                                    Err(err) => ActionResultPayload { req_id: req.req_id, ok: false, message: err.to_string() },
-                                }
-                            }
-                            "__voice_hold_up" => {
-                                held.voice_held = false;
-                                match input.send_media("voice_hold_up") {
-                                    Ok(()) => ActionResultPayload { req_id: req.req_id, ok: true, message: String::new() },
-                                    Err(err) => ActionResultPayload { req_id: req.req_id, ok: false, message: err.to_string() },
-                                }
-                            }
-                            id if id.starts_with("__hk:") => {
-                                let raw = &id["__hk:".len()..];
-                                let keys: Vec<String> = raw
-                                    .split('+')
-                                    .map(|s| s.trim().to_string())
-                                    .filter(|s| !s.is_empty())
-                                    .collect();
-                                match input.send_hotkey(&keys) {
-                                    Ok(()) => ActionResultPayload { req_id: req.req_id, ok: true, message: String::new() },
-                                    Err(err) => ActionResultPayload { req_id: req.req_id, ok: false, message: err.to_string() },
-                                }
-                            }
-                            _ => {
-                                let spec = config_rx.borrow().action_index.get(&req.id).cloned();
-                                match spec {
-                                    Some(s) => match execute_action(&req.id, &s, input.as_ref().as_ref()).await {
-                                        Ok(()) => ActionResultPayload {
-                                            req_id: req.req_id,
-                                            ok: true,
-                                            message: String::new(),
-                                        },
-                                        Err(err) => ActionResultPayload {
-                                            req_id: req.req_id,
-                                            ok: false,
-                                            message: err.to_string(),
-                                        },
-                                    },
-                                    None => ActionResultPayload {
-                                        req_id: req.req_id,
-                                        ok: false,
-                                        message: format!("unknown action id: {}", req.id),
-                                    },
-                                }
-                            }
-                        };
-                        outbound.send(&mut writer, &Frame::ActionResult(result)).await?;
+                    Frame::Pong(_) => continue,
+                    _ if !paste.is_empty() || !queued.is_empty() => {
+                        // The select guard above prevents this branch from
+                        // exceeding the frame bound.  The byte bound may be
+                        // exceeded by one already-decoded frame, which keeps
+                        // the accounting bounded without rejecting input.
+                        anyhow::ensure!(queued.len() < MAX_QUEUED_INPUT, "input queue full");
+                        queued_bytes = queued_bytes.saturating_add(queued_input_bytes(&frame));
+                        queued.push_back(frame);
+                        continue;
                     }
-                    Frame::KeyText(p) => {
-                        if let Err(err) = input.send_text(&p.text) {
-                            debug!(?err, "send_text failed");
-                        }
-                    }
-                    other => {
-                        debug!(?other, "ignoring unexpected client frame");
-                    }
+                    _ => frame,
                 }
             }
             cfg_changed = config_rx.changed() => {
-                if cfg_changed.is_err() || config_rx.borrow().config.auth.token != current_token {
+                let snapshot = config_rx.borrow_and_update().clone();
+                if cfg_changed.is_err() || snapshot.config.auth.token != current_token {
                     return Ok(());
                 }
-                {
-                    let sync = config_rx.borrow().to_sync_payload(
-                        input.list_audio_inputs(),
-                        input
-                            .list_audio_input_devices()
-                            .into_iter()
-                            .map(|d| d.to_protocol())
-                            .collect(),
-                    );
-                    outbound.send(&mut writer, &Frame::ConfigSync(sync)).await?;
+                let sync = config_frame(&snapshot, held.input);
+                outbound.send(&mut writer, &sync).await?;
+                continue;
+            }
+        };
+        if config_rx.borrow().config.auth.token != current_token {
+            return Ok(());
+        }
+        match frame {
+            Frame::MouseMove { dx, dy } => {
+                if let Err(err) = input.mouse_move(dx, dy) {
+                    debug!(?err, "mouse_move failed");
                 }
             }
+            Frame::MouseButton { button, action } => {
+                if let Err(err) = input.mouse_button(button, action) {
+                    debug!(?err, "mouse_button failed");
+                } else {
+                    held.buttons.retain(|b| *b != button);
+                    if action == MouseButtonAction::Down {
+                        held.buttons.push(button);
+                    }
+                }
+            }
+            Frame::MouseScroll { dx, dy } => {
+                if let Err(err) = input.mouse_scroll(dx, dy) {
+                    debug!(?err, "mouse_scroll failed");
+                }
+            }
+            Frame::ActionTrigger(req) => {
+                let snapshot = config_rx.borrow().clone();
+                if snapshot.config.auth.token != current_token {
+                    return Ok(());
+                }
+                let outcome = if let Some(device) = req.id.strip_prefix("__set_audio_input:") {
+                    let result = input.set_audio_input_detailed(device);
+                    if result
+                        .as_ref()
+                        .map_or(true, |value| value.should_refresh_devices())
+                    {
+                        let sync = config_frame(&snapshot, held.input);
+                        outbound.send(&mut writer, &sync).await?;
+                    }
+                    result.map(|value| value.message())
+                } else {
+                    held.trigger(&req.id, &snapshot)
+                        .await
+                        .map(|_| String::new())
+                };
+                let result = ActionResultPayload {
+                    req_id: req.req_id,
+                    ok: outcome.is_ok(),
+                    message: outcome.unwrap_or_else(|err| err.to_string()),
+                };
+                outbound
+                    .send(&mut writer, &Frame::ActionResult(result))
+                    .await?;
+            }
+            Frame::KeyText(p) => {
+                paste.spawn(send_text(
+                    Arc::clone(&input),
+                    p.text,
+                    Arc::clone(&paste_cancelled),
+                ));
+            }
+            _ => debug!("ignoring unexpected client frame"),
         }
+    }
+}
+
+// Limit the work that can still reach the OS after a disconnect cancels a
+// paste. Dropping a running spawn_blocking task alone cannot interrupt it.
+async fn send_text(
+    input: Arc<Box<dyn InputBackend>>,
+    text: String,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<()> {
+    let mut rest = text.as_str();
+    while !rest.is_empty() {
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
+        let end = rest.floor_char_boundary(256);
+        let batch = rest[..end].to_owned();
+        rest = &rest[end..];
+        let input = input.clone();
+        tokio::task::spawn_blocking(move || input.send_text(&batch)).await??;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+    use lazydeck_input::PermissionStatus;
+    use lazydeck_protocol::{
+        compute_hmac_hex, generate_token_hex, ActionTriggerPayload, AuthResponsePayload,
+        KeyTextPayload,
+    };
+    use lazydeck_transport::ChannelKind;
+    use std::sync::Mutex;
+
+    struct TestKeyboard {
+        events: Arc<Mutex<Vec<String>>>,
+        first_started: Arc<tokio::sync::Notify>,
+        release: Arc<std::sync::atomic::AtomicBool>,
+        gate_first_text: bool,
+        first_text: std::sync::atomic::AtomicBool,
+    }
+
+    impl InputBackend for TestKeyboard {
+        fn check_permissions(&self) -> PermissionStatus {
+            unreachable!()
+        }
+        fn mouse_move(&self, dx: i16, dy: i16) -> Result<()> {
+            self.events.lock().unwrap().push(format!("move:{dx}:{dy}"));
+            Ok(())
+        }
+        fn mouse_button(&self, _: MouseButtonKind, _: MouseButtonAction) -> Result<()> {
+            unreachable!()
+        }
+        fn mouse_scroll(&self, _: i16, _: i16) -> Result<()> {
+            unreachable!()
+        }
+        fn send_media(&self, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        fn send_hotkey(&self, keys: &[String]) -> Result<()> {
+            self.events.lock().unwrap().push(keys.join("+"));
+            Ok(())
+        }
+        fn send_text(&self, text: &str) -> Result<()> {
+            if self.gate_first_text
+                && !self
+                    .first_text
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                self.first_started.notify_one();
+                while !self.release.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            }
+            self.events.lock().unwrap().push(format!("text:{text}"));
+            Ok(())
+        }
+    }
+
+    async fn start_session(
+        input: Arc<Box<dyn InputBackend>>,
+    ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+        let (mut phone, server) = tokio::io::duplex(4096);
+        let conn = IncomingConnection {
+            channel: ChannelKind::Lan,
+            peer_label: "test".into(),
+            stream: Box::new(server),
+            on_close: None,
+        };
+        let mut cfg = AppConfig::default();
+        let token = generate_token_hex();
+        cfg.auth.token = token.clone();
+        let (tx, rx) = watch::channel(Arc::new(ConfigSnapshot::from_config(1, cfg)));
+        let task = tokio::spawn(async move {
+            let _config_sender = tx;
+            handle_session(conn, input, rx, "test".into()).await;
+        });
+        let Some(Frame::AuthChallenge(challenge)) = read_frame(&mut phone).await.unwrap() else {
+            panic!("missing challenge");
+        };
+        write_frame(
+            &mut phone,
+            &Frame::AuthResponse(AuthResponsePayload {
+                hmac: compute_hmac_hex(&token, &challenge.nonce),
+                client_nonce: None,
+                client: "test".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(read_frame(&mut phone).await.unwrap(), Some(Frame::AuthResult(a)) if a.ok)
+        );
+        assert!(matches!(
+            read_frame(&mut phone).await.unwrap(),
+            Some(Frame::ConfigSync(_))
+        ));
+        (phone, task)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_paste_keeps_heartbeat_alive_and_return_in_order() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let input = Arc::new(Box::new(TestKeyboard {
+            events: events.clone(),
+            first_started: first_started.clone(),
+            release: release.clone(),
+            gate_first_text: true,
+            first_text: std::sync::atomic::AtomicBool::new(false),
+        }) as Box<dyn InputBackend>);
+        let (mut phone, task) = start_session(input).await;
+        let started = first_started.notified();
+        write_frame(
+            &mut phone,
+            &Frame::KeyText(KeyTextPayload {
+                text: "first".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), started)
+            .await
+            .expect("first paste did not reach the gate");
+        for frame in [
+            Frame::ActionTrigger(ActionTriggerPayload {
+                id: "__key_return".into(),
+                req_id: 1,
+            }),
+            Frame::Ping(42),
+        ] {
+            write_frame(&mut phone, &frame).await.unwrap();
+        }
+        let pong = tokio::time::timeout(Duration::from_millis(700), read_frame(&mut phone)).await;
+        assert!(matches!(pong, Ok(Ok(Some(Frame::Pong(42))))));
+        release.store(true, std::sync::atomic::Ordering::Release);
+        assert!(matches!(
+            read_frame(&mut phone).await.unwrap(),
+            Some(Frame::ActionResult(a)) if a.ok
+        ));
+        assert_eq!(*events.lock().unwrap(), ["text:first", "return"]);
+        drop(phone);
+        task.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slow_paste_backpressures_more_than_512_frames_in_order() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let first_started = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let input = Arc::new(Box::new(TestKeyboard {
+                events: events.clone(),
+                first_started: first_started.clone(),
+                release: release.clone(),
+                gate_first_text: true,
+                first_text: std::sync::atomic::AtomicBool::new(false),
+            }) as Box<dyn InputBackend>);
+            let (phone, task) = start_session(input).await;
+            let (mut reader, mut writer) = tokio::io::split(phone);
+            let started = first_started.notified();
+            write_frame(
+                &mut writer,
+                &Frame::KeyText(KeyTextPayload {
+                    text: "text-000".into(),
+                }),
+            )
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), started)
+                .await
+                .expect("first paste did not reach the gate");
+
+            let writer_task = tokio::spawn(async move {
+                write_frame(&mut writer, &Frame::Ping(7)).await?;
+                for index in 1..=600 {
+                    write_frame(
+                        &mut writer,
+                        &Frame::KeyText(KeyTextPayload {
+                            text: format!("text-{index:03}"),
+                        }),
+                    )
+                    .await?;
+                }
+                for index in 0..600 {
+                    write_frame(
+                        &mut writer,
+                        &Frame::MouseMove {
+                            dx: index as i16,
+                            dy: -(index as i16),
+                        },
+                    )
+                    .await?;
+                }
+                write_frame(
+                    &mut writer,
+                    &Frame::ActionTrigger(ActionTriggerPayload {
+                        id: "__key_return".into(),
+                        req_id: 77,
+                    }),
+                )
+                .await
+            });
+
+            let pong = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut reader))
+                .await
+                .expect("heartbeat timed out while paste was gated")
+                .unwrap();
+            assert!(matches!(pong, Some(Frame::Pong(7))));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!writer_task.is_finished(), "writer was not backpressured");
+            release.store(true, std::sync::atomic::Ordering::Release);
+            tokio::time::timeout(Duration::from_secs(8), writer_task)
+                .await
+                .expect("input writer timed out")
+                .expect("input writer panicked")
+                .expect("input writer failed");
+
+            loop {
+                let frame = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut reader))
+                    .await
+                    .expect("action result timed out")
+                    .unwrap();
+                if matches!(
+                    frame,
+                    Some(Frame::ActionResult(ActionResultPayload {
+                        req_id: 77,
+                        ok: true,
+                        ..
+                    }))
+                ) {
+                    break;
+                }
+            }
+            {
+                let events = events.lock().unwrap();
+                let text_events = events
+                    .iter()
+                    .filter(|event| event.starts_with("text:"))
+                    .count();
+                let move_events = events
+                    .iter()
+                    .filter(|event| event.starts_with("move:"))
+                    .count();
+                assert_eq!(text_events, 601);
+                assert_eq!(move_events, 600);
+                assert_eq!(events.first().map(String::as_str), Some("text:text-000"));
+                assert_eq!(events.get(601).map(String::as_str), Some("move:0:0"));
+                assert_eq!(events.last().map(String::as_str), Some("return"));
+            }
+            drop(reader);
+            task.await.unwrap();
+        })
+        .await
+        .expect("slow paste regression timed out");
     }
 }

@@ -25,6 +25,7 @@ void main() {
   late bool silent;
   late bool delayChallenge;
   late int moves;
+  final receivedText = StringBuffer();
 
   void accept(Socket s, {bool valid = true, String host = 'lan'}) {
     peers.add(s);
@@ -61,6 +62,8 @@ void main() {
               if (!silent && outbound != null) {
                 s.add(await outbound!.seal(encodePong(frame.decodeUint64Le())));
               }
+            case MsgType.keyText:
+              receivedText.write(frame.decodeJson()['text']);
             case MsgType.mouseMove:
               moves++;
           }
@@ -152,6 +155,16 @@ void main() {
       expect(peers, hasLength(2));
     },
   );
+  test('large escaped text reaches the peer without splitting emoji', () async {
+    await start();
+    await until(() => rtts.isNotEmpty);
+    final text = '\u0000\n"\\' * 9000 + '👩‍💻中' * 3000;
+    client.sendText(text);
+    await until(() => receivedText.length >= text.length);
+    expect(receivedText.toString() == text, isTrue);
+    expect(connected, ['LAN']);
+  });
+
   test('alternate address connects without waiting for primary', () async {
     await client.configureAndStart(
       host: '127.0.0.2,127.0.0.1',

@@ -12,7 +12,7 @@ pub async fn execute_action(
 ) -> Result<()> {
     match spec {
         ActionSpec::OpenUrl { url } => {
-            info!(action_id, url = %url, "opening URL");
+            info!(action_id, "opening URL");
             open::that_detached(url)?;
             Ok(())
         }

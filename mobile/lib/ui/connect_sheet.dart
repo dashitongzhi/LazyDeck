@@ -73,14 +73,15 @@ class _ConnectSheetState extends State<ConnectSheet> {
   }
 
   Future<void> _save() async {
-    final lanPort = int.tryParse(_lanPortCtrl.text.trim()) ?? 19420;
-    final usbPort = int.tryParse(_usbPortCtrl.text.trim()) ?? 19421;
-    if ([lanPort, usbPort].any((port) => port < 1 || port > 65535) ||
-        int.tryParse(_lanPortCtrl.text.trim()) == null ||
-        int.tryParse(_usbPortCtrl.text.trim()) == null ||
-        (_mode == ConnectionMode.lanOnly && _hostCtrl.text.trim().isEmpty) ||
-        _tokenCtrl.text.trim().isEmpty) {
-      setState(() => _error = '请填写配对 Token、有效端口 (1–65535)，仅局域网模式需填写电脑地址');
+    final info = PairingInfo(
+      host: _hostCtrl.text.trim(),
+      port: int.tryParse(_lanPortCtrl.text.trim(), radix: 10) ?? 0,
+      usbPort: int.tryParse(_usbPortCtrl.text.trim(), radix: 10) ?? 0,
+      token: _tokenCtrl.text.trim(),
+    );
+    final error = info.validationError(requireHost: _mode == ConnectionMode.lanOnly);
+    if (error != null) {
+      setState(() => _error = error);
       return;
     }
     final sensChanged =
@@ -94,10 +95,10 @@ class _ConnectSheetState extends State<ConnectSheet> {
     }
     await widget.controller.updateConnectionSettings(
       customName: _nameCtrl.text.trim(),
-      host: _hostCtrl.text.trim(),
-      lanPort: lanPort,
-      usbPort: usbPort,
-      token: _tokenCtrl.text.trim(),
+      host: info.host,
+      lanPort: info.port,
+      usbPort: info.usbPort,
+      token: info.token,
       mode: _mode,
     );
     if (mounted) Navigator.of(context).pop();
@@ -351,12 +352,13 @@ class _ConnectSheetState extends State<ConnectSheet> {
                       IconButton(
                         onPressed: () async {
                           await widget.controller.removeSavedDevice(d.token);
+                          if (!mounted) return;
                           if (_tokenCtrl.text.trim() == d.token) {
                             _tokenCtrl.clear();
                             _hostCtrl.clear();
                             _nameCtrl.clear();
                           }
-                          if (mounted) setState(() {});
+                          setState(() {});
                         },
                         padding: EdgeInsets.zero,
                         constraints: const BoxConstraints.tightFor(
@@ -427,8 +429,6 @@ class _ConnectSheetState extends State<ConnectSheet> {
                 );
               },
             ),
-            if (_error != null)
-              Text(_error!, style: TextStyle(color: LazyDeckColors.appleRed)),
             _labeledInput(_nameCtrl, '电脑自定义名称', '例如：我的 MacBook Pro'),
             const SizedBox(height: 10),
             Row(
@@ -528,6 +528,8 @@ class _ConnectSheetState extends State<ConnectSheet> {
               ],
             ),
             const SizedBox(height: 18),
+            if (_error != null)
+              Text(_error!, style: TextStyle(color: LazyDeckColors.appleRed)),
             ShadButton(
               onPressed: _save,
               width: double.infinity,
@@ -714,9 +716,10 @@ class _ConnectSheetState extends State<ConnectSheet> {
   }
 
   Widget _modeChip(ConnectionMode m, String text) {
-    final active =
-        _mode == m || (m == ConnectionMode.auto && _mode == ConnectionMode.autoBle);
-    return Expanded(
+    final active = _mode == m;
+    return Semantics(
+      button: true,
+      selected: active,
       child: GestureDetector(
         onTap: () {
           setState(() => _mode = m);
@@ -724,8 +727,8 @@ class _ConnectSheetState extends State<ConnectSheet> {
         },
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 140),
-          height: 34,
-          alignment: Alignment.center,
+          constraints: const BoxConstraints(minHeight: 34),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
           decoration: BoxDecoration(
             color: active
                 ? LazyDeckColors.appleBlue.withValues(alpha: 0.16)
@@ -800,6 +803,7 @@ class _QrScannerPage extends StatefulWidget {
 
 class _QrScannerPageState extends State<_QrScannerPage> {
   bool _handled = false;
+  bool _invalidCode = false;
 
   void _onDetect(BarcodeCapture capture) {
     if (_handled) return;
@@ -808,14 +812,14 @@ class _QrScannerPageState extends State<_QrScannerPage> {
       if (raw == null || raw.isEmpty) continue;
       try {
         final map = jsonDecode(raw) as Map<String, dynamic>;
-        final info = PairingInfo.fromJson(map);
-        if (info.token.isNotEmpty) {
-          _handled = true;
-          if (!mounted) return;
-          Navigator.of(context).pop(info);
-          return;
-        }
-      } catch (_) {}
+        final info = PairingInfo.fromQr(map);
+        if (!mounted) return;
+        _handled = true;
+        Navigator.of(context).pop(info);
+        return;
+      } catch (_) {
+        if (mounted && !_invalidCode) setState(() => _invalidCode = true);
+      }
     }
   }
 
@@ -826,7 +830,7 @@ class _QrScannerPageState extends State<_QrScannerPage> {
       appBar: AppBar(
         backgroundColor: Colors.black,
         foregroundColor: LazyDeckColors.textPrimary,
-        title: const Text('扫描电脑端配对二维码', style: TextStyle(fontSize: 15)),
+        title: Text(_invalidCode ? '二维码无效，请扫描电脑端配对码' : '扫描电脑端配对二维码', style: const TextStyle(fontSize: 15)),
       ),
       body: MobileScanner(onDetect: _onDetect),
     );
