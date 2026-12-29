@@ -31,9 +31,12 @@ void main() {
     }
   });
 
-  Future<LazyDeckController> showSheet(WidgetTester tester) async {
+  Future<LazyDeckController> showSheet(
+    WidgetTester tester, {
+    Size size = const Size(375, 812),
+  }) async {
     SharedPreferences.setMockInitialValues({});
-    tester.view.physicalSize = const Size(375, 812);
+    tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -47,6 +50,27 @@ void main() {
     await tester.pumpAndSettle();
     return controller;
   }
+
+  testWidgets('an open sheet tracks touchpad changes on a small phone', (
+    tester,
+  ) async {
+    final controller = await showSheet(tester, size: const Size(320, 568));
+    await controller.updateTouchpadSettings(
+      sensitivity: 2.4,
+      naturalScroll: false,
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('2.4x'), findsOneWidget);
+    expect(tester.widget<ShadSwitch>(find.byType(ShadSwitch)).value, isFalse);
+    final slider = find.byType(ShadSlider);
+    await tester.ensureVisible(slider);
+    await tester.pumpAndSettle();
+    await tester.tapAt(tester.getCenter(slider));
+    await tester.pumpAndSettle();
+    expect(controller.sensitivity, closeTo(1.75, 0.15));
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('connection sheet lays out all modes with a single selection', (
     tester,

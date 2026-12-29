@@ -43,6 +43,25 @@ pub trait InputBackend: Send + Sync {
     }
 }
 
+/// Check configured shortcuts without sending keyboard or media events.
+pub fn validate_hotkey(keys: &[String]) -> Result<()> {
+    anyhow::ensure!(!keys.is_empty(), "hotkey needs at least one key");
+    anyhow::ensure!(
+        keys.iter().all(|k| !k.trim().is_empty()),
+        "hotkey contains an empty key"
+    );
+    #[cfg(target_os = "macos")]
+    macos::parse_hotkey(keys)?;
+    Ok(())
+}
+
+pub fn validate_media(command: &str) -> Result<()> {
+    anyhow::ensure!(!command.trim().is_empty(), "media command cannot be empty");
+    #[cfg(target_os = "macos")]
+    macos::parse_media(command)?;
+    Ok(())
+}
+
 /// Create the platform-native input backend.
 pub fn create_backend() -> Box<dyn InputBackend> {
     #[cfg(target_os = "macos")]

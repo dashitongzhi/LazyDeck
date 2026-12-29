@@ -26,7 +26,7 @@ class _ConnectSheetState extends State<ConnectSheet> {
   late final TextEditingController _usbPortCtrl;
   late final TextEditingController _tokenCtrl;
   late ConnectionMode _mode;
-  late double _sensitivity;
+  late final ShadSliderController _sensitivity;
   late bool _naturalScroll;
   String? _error;
   double _headerDragOffset = 0;
@@ -41,12 +41,35 @@ class _ConnectSheetState extends State<ConnectSheet> {
     _usbPortCtrl = TextEditingController(text: c.usbPort.toString());
     _tokenCtrl = TextEditingController(text: c.token);
     _mode = c.mode;
-    _sensitivity = c.sensitivity;
+    _sensitivity = ShadSliderController(initialValue: c.sensitivity.clamp(0.5, 3.0));
     _naturalScroll = c.naturalScroll;
+    c.addListener(_syncTouchpad);
+  }
+
+  @override
+  void didUpdateWidget(covariant ConnectSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.controller != oldWidget.controller) {
+      oldWidget.controller.removeListener(_syncTouchpad);
+      widget.controller.addListener(_syncTouchpad);
+      _syncTouchpad();
+    }
+  }
+
+  void _syncTouchpad() {
+    final c = widget.controller;
+    final speed = c.sensitivity.clamp(0.5, 3.0);
+    if (_sensitivity.value == speed && _naturalScroll == c.naturalScroll) return;
+    setState(() {
+      _sensitivity.value = speed;
+      _naturalScroll = c.naturalScroll;
+    });
   }
 
   @override
   void dispose() {
+    widget.controller.removeListener(_syncTouchpad);
+    _sensitivity.dispose();
     _nameCtrl.dispose();
     _hostCtrl.dispose();
     _lanPortCtrl.dispose();
@@ -79,20 +102,15 @@ class _ConnectSheetState extends State<ConnectSheet> {
       usbPort: int.tryParse(_usbPortCtrl.text.trim(), radix: 10) ?? 0,
       token: _tokenCtrl.text.trim(),
     );
-    final error = info.validationError(requireHost: _mode == ConnectionMode.lanOnly);
+    final error = info.validationError(
+      requireHost: _mode == ConnectionMode.lanOnly,
+    );
     if (error != null) {
       setState(() => _error = error);
       return;
     }
-    final sensChanged =
-        (_sensitivity - widget.controller.sensitivity).abs() > 0.001;
-    final scrollChanged = _naturalScroll != widget.controller.naturalScroll;
-    if (sensChanged || scrollChanged) {
-      await widget.controller.updateTouchpadSettings(
-        sensitivity: sensChanged ? _sensitivity : null,
-        naturalScroll: scrollChanged ? _naturalScroll : null,
-      );
-    }
+    // Touchpad edits are already persisted by their controls. Saving the
+    // connection must not overwrite settings received during a hot reload.
     await widget.controller.updateConnectionSettings(
       customName: _nameCtrl.text.trim(),
       host: info.host,
@@ -483,11 +501,10 @@ class _ConnectSheetState extends State<ConnectSheet> {
                 const SizedBox(width: 12),
                 Expanded(
                   child: ShadSlider(
-                    initialValue: _sensitivity.clamp(0.5, 3.0),
+                    controller: _sensitivity,
                     min: 0.5,
                     max: 3.0,
                     onChanged: (v) {
-                      setState(() => _sensitivity = v);
                       widget.controller.updateTouchpadSettings(sensitivity: v);
                     },
                   ),
@@ -495,13 +512,16 @@ class _ConnectSheetState extends State<ConnectSheet> {
                 const SizedBox(width: 10),
                 SizedBox(
                   width: 38,
-                  child: Text(
-                    '${_sensitivity.toStringAsFixed(1)}x',
-                    textAlign: TextAlign.right,
-                    style: TextStyle(
-                      color: LazyDeckColors.textPrimary,
-                      fontSize: 12,
-                      fontFeatures: const [FontFeature.tabularFigures()],
+                  child: ValueListenableBuilder<double>(
+                    valueListenable: _sensitivity,
+                    builder: (_, speed, _) => Text(
+                      '${speed.toStringAsFixed(1)}x',
+                      textAlign: TextAlign.right,
+                      style: TextStyle(
+                        color: LazyDeckColors.textPrimary,
+                        fontSize: 12,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
                     ),
                   ),
                 ),

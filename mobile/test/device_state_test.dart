@@ -68,6 +68,53 @@ void main() {
     expect(controller.isVoiceActive, isFalse);
   });
 
+  test('backgrounding during speech finalization cancels late text', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    final stopped = Completer<String>();
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(speech, (call) async {
+      calls.add(call.method);
+      if (call.method == 'stop') return stopped.future;
+      return '';
+    });
+    controller
+      ..status = ConnectionStatus.connected
+      ..voiceSource = VoiceInputSource.phoneMic
+      ..isPhoneVoiceRecording = true
+      ..phoneVoicePreview = 'partial';
+    controller.triggerAction('voice_input');
+    // RemotePage only cancels a still-active session on pause.
+    if (controller.isVoiceActive) await controller.cancelPhoneMicVoice();
+    stopped.complete('final');
+    await Future<void>.delayed(Duration.zero);
+    expect(calls, ['stop', 'cancel']);
+    expect(controller.isVoiceActive, isFalse);
+    expect(controller.lastToastMessage, '已取消语音输入');
+  });
+
+  test('a second stop tap cannot discard the final transcription', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    final stopped = Completer<String>();
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(speech, (call) async {
+      calls.add(call.method);
+      if (call.method == 'stop') return stopped.future;
+      return true;
+    });
+    controller
+      ..status = ConnectionStatus.connected
+      ..voiceSource = VoiceInputSource.phoneMic
+      ..isPhoneVoiceRecording = true;
+    controller.triggerAction('voice_input');
+    controller.triggerAction('voice_input');
+    stopped.complete('final');
+    await Future<void>.delayed(Duration.zero);
+    expect(calls, ['stop']);
+    expect(controller.lastToastMessage, '已发送：final');
+    expect(controller.toastSeq, 1);
+    expect(controller.isVoiceActive, isFalse);
+  });
+
   test(
     'unavailable secure storage does not persist new secrets in preferences',
     () async {
@@ -185,4 +232,28 @@ void main() {
       expect(controller.token.isEmpty, isTrue);
     },
   );
+
+  test('a malformed saved entry does not erase other computers', () async {
+    final original = clientNonce();
+    final stored = <String, String>{
+      'lazydeck.saved_devices.v1': jsonEncode([
+        {'token': clientNonce(), 'port': 'invalid'},
+        {'token': original},
+      ]),
+    };
+    messenger.setMockMethodCallHandler(storage, (call) async {
+      final key = call.arguments['key'] as String;
+      if (call.method == 'read') return stored[key];
+      if (call.method == 'write') stored[key] = call.arguments['value'];
+      return null;
+    });
+    await controller.init();
+    expect(controller.savedDevices.length, 1);
+    await controller.applyPairing(
+      PairingInfo(host: '', port: 19420, usbPort: 19421, token: clientNonce()),
+    );
+    final saved = jsonDecode(stored['lazydeck.saved_devices.v1']!) as List;
+    expect(saved.length, 2);
+    expect(saved.any((item) => item['token'] == original), isTrue);
+  });
 }

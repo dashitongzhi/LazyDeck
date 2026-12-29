@@ -9,7 +9,7 @@ use lazydeck_protocol::{
 };
 use lazydeck_transport::IncomingConnection;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -28,11 +28,11 @@ static IN_FLIGHT_SESSIONS: AtomicUsize = AtomicUsize::new(0);
 
 static LEGACY_SESSIONS: AtomicUsize = AtomicUsize::new(0);
 
-struct PasteCancellationGuard(Arc<std::sync::atomic::AtomicBool>);
+struct PasteCancellationGuard(Arc<AtomicBool>);
 
 impl Drop for PasteCancellationGuard {
     fn drop(&mut self) {
-        self.0.store(true, std::sync::atomic::Ordering::Release);
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -321,7 +321,7 @@ async fn run_session(
     // queue limit ineffective.  A cancellation flag also prevents chunks
     // after a disconnected session from reaching the OS.
     let mut paste = tokio::task::JoinSet::new();
-    let paste_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let paste_cancelled = Arc::new(AtomicBool::new(false));
     let _paste_cancellation = PasteCancellationGuard(Arc::clone(&paste_cancelled));
     let mut queued = VecDeque::new();
     let mut queued_bytes = 0usize;
@@ -441,11 +441,11 @@ async fn run_session(
                     .await?;
             }
             Frame::KeyText(p) => {
-                paste.spawn(send_text(
-                    Arc::clone(&input),
-                    p.text,
-                    Arc::clone(&paste_cancelled),
-                ));
+                let input = Arc::clone(&input);
+                let cancelled = Arc::clone(&paste_cancelled);
+                paste.spawn_blocking(move || {
+                    send_text(input.as_ref().as_ref(), &p.text, &cancelled)
+                });
             }
             _ => debug!("ignoring unexpected client frame"),
         }
@@ -454,21 +454,11 @@ async fn run_session(
 
 // Limit the work that can still reach the OS after a disconnect cancels a
 // paste. Dropping a running spawn_blocking task alone cannot interrupt it.
-async fn send_text(
-    input: Arc<Box<dyn InputBackend>>,
-    text: String,
-    cancelled: Arc<std::sync::atomic::AtomicBool>,
-) -> Result<()> {
-    let mut rest = text.as_str();
-    while !rest.is_empty() {
-        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
-            return Ok(());
-        }
+fn send_text(input: &dyn InputBackend, mut rest: &str, cancelled: &AtomicBool) -> Result<()> {
+    while !rest.is_empty() && !cancelled.load(Ordering::Acquire) {
         let end = rest.floor_char_boundary(256);
-        let batch = rest[..end].to_owned();
+        input.send_text(&rest[..end])?;
         rest = &rest[end..];
-        let input = input.clone();
-        tokio::task::spawn_blocking(move || input.send_text(&batch)).await??;
     }
     Ok(())
 }
@@ -483,14 +473,24 @@ mod tests {
         KeyTextPayload,
     };
     use lazydeck_transport::ChannelKind;
-    use std::sync::Mutex;
+    use std::sync::{mpsc, Mutex};
 
     struct TestKeyboard {
         events: Arc<Mutex<Vec<String>>>,
         first_started: Arc<tokio::sync::Notify>,
-        release: Arc<std::sync::atomic::AtomicBool>,
-        gate_first_text: bool,
-        first_text: std::sync::atomic::AtomicBool,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl TestKeyboard {
+        fn gated() -> (Self, mpsc::Sender<()>) {
+            let (tx, rx) = mpsc::channel();
+            let keyboard = Self {
+                events: Arc::default(),
+                first_started: Arc::default(),
+                release: Mutex::new(Some(rx)),
+            };
+            (keyboard, tx)
+        }
     }
 
     impl InputBackend for TestKeyboard {
@@ -515,15 +515,10 @@ mod tests {
             Ok(())
         }
         fn send_text(&self, text: &str) -> Result<()> {
-            if self.gate_first_text
-                && !self
-                    .first_text
-                    .swap(true, std::sync::atomic::Ordering::AcqRel)
-            {
+            if let Some(release) = self.release.lock().unwrap().take() {
                 self.first_started.notify_one();
-                while !self.release.load(std::sync::atomic::Ordering::Acquire) {
-                    std::thread::yield_now();
-                }
+                // A failing test drops the sender, unblocking runtime shutdown.
+                release.recv_timeout(Duration::from_secs(5))?;
             }
             self.events.lock().unwrap().push(format!("text:{text}"));
             Ok(())
@@ -572,17 +567,52 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_paste_cancels_at_a_utf8_boundary_on_disconnect() {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let (keyboard, release) = TestKeyboard::gated();
+            let events = keyboard.events.clone();
+            let first_started = keyboard.first_started.clone();
+            let input = Arc::new(Box::new(keyboard) as Box<dyn InputBackend>);
+            let remaining = Arc::downgrade(&input);
+            let (mut phone, task) = start_session(input).await;
+            let first = "中".repeat(85);
+            write_frame(
+                &mut phone,
+                &Frame::KeyText(KeyTextPayload {
+                    text: format!("{first}🚀tail"),
+                }),
+            )
+            .await
+            .unwrap();
+            first_started.notified().await;
+            write_frame(
+                &mut phone,
+                &Frame::KeyText(KeyTextPayload {
+                    text: "queued".into(),
+                }),
+            )
+            .await
+            .unwrap();
+            drop(phone);
+            task.await.unwrap();
+            release.send(()).unwrap();
+            // The native call already in progress can finish, but neither
+            // the remaining chunk nor a queued paste should reach the OS.
+            while remaining.strong_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(*events.lock().unwrap(), [format!("text:{first}")]);
+        })
+        .await
+        .expect("disconnect did not cancel paste");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn slow_paste_keeps_heartbeat_alive_and_return_in_order() {
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let first_started = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let input = Arc::new(Box::new(TestKeyboard {
-            events: events.clone(),
-            first_started: first_started.clone(),
-            release: release.clone(),
-            gate_first_text: true,
-            first_text: std::sync::atomic::AtomicBool::new(false),
-        }) as Box<dyn InputBackend>);
+        let (keyboard, release) = TestKeyboard::gated();
+        let events = keyboard.events.clone();
+        let first_started = keyboard.first_started.clone();
+        let input = Arc::new(Box::new(keyboard) as Box<dyn InputBackend>);
         let (mut phone, task) = start_session(input).await;
         let started = first_started.notified();
         write_frame(
@@ -607,9 +637,9 @@ mod tests {
         }
         let pong = tokio::time::timeout(Duration::from_millis(700), read_frame(&mut phone)).await;
         assert!(matches!(pong, Ok(Ok(Some(Frame::Pong(42))))));
-        release.store(true, std::sync::atomic::Ordering::Release);
+        release.send(()).unwrap();
         assert!(matches!(
-            read_frame(&mut phone).await.unwrap(),
+            tokio::time::timeout(Duration::from_secs(2), read_frame(&mut phone)).await.unwrap().unwrap(),
             Some(Frame::ActionResult(a)) if a.ok
         ));
         assert_eq!(*events.lock().unwrap(), ["text:first", "return"]);
@@ -620,16 +650,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn slow_paste_backpressures_more_than_512_frames_in_order() {
         tokio::time::timeout(Duration::from_secs(10), async {
-            let events = Arc::new(Mutex::new(Vec::new()));
-            let first_started = Arc::new(tokio::sync::Notify::new());
-            let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let input = Arc::new(Box::new(TestKeyboard {
-                events: events.clone(),
-                first_started: first_started.clone(),
-                release: release.clone(),
-                gate_first_text: true,
-                first_text: std::sync::atomic::AtomicBool::new(false),
-            }) as Box<dyn InputBackend>);
+            let (keyboard, release) = TestKeyboard::gated();
+            let events = keyboard.events.clone();
+            let first_started = keyboard.first_started.clone();
+            let input = Arc::new(Box::new(keyboard) as Box<dyn InputBackend>);
             let (phone, task) = start_session(input).await;
             let (mut reader, mut writer) = tokio::io::split(phone);
             let started = first_started.notified();
@@ -683,43 +707,37 @@ mod tests {
             assert!(matches!(pong, Some(Frame::Pong(7))));
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert!(!writer_task.is_finished(), "writer was not backpressured");
-            release.store(true, std::sync::atomic::Ordering::Release);
+            release.send(()).unwrap();
             tokio::time::timeout(Duration::from_secs(8), writer_task)
                 .await
                 .expect("input writer timed out")
                 .expect("input writer panicked")
                 .expect("input writer failed");
 
-            loop {
-                let frame = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut reader))
-                    .await
-                    .expect("action result timed out")
-                    .unwrap();
-                if matches!(
-                    frame,
-                    Some(Frame::ActionResult(ActionResultPayload {
-                        req_id: 77,
-                        ok: true,
-                        ..
-                    }))
-                ) {
-                    break;
-                }
-            }
+            let frame = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut reader))
+                .await
+                .expect("action result timed out")
+                .unwrap();
+            assert!(matches!(
+                frame,
+                Some(Frame::ActionResult(ActionResultPayload {
+                    req_id: 77,
+                    ok: true,
+                    ..
+                }))
+            ));
             {
                 let events = events.lock().unwrap();
-                let text_events = events
-                    .iter()
-                    .filter(|event| event.starts_with("text:"))
-                    .count();
-                let move_events = events
-                    .iter()
-                    .filter(|event| event.starts_with("move:"))
-                    .count();
-                assert_eq!(text_events, 601);
-                assert_eq!(move_events, 600);
-                assert_eq!(events.first().map(String::as_str), Some("text:text-000"));
-                assert_eq!(events.get(601).map(String::as_str), Some("move:0:0"));
+                assert_eq!(events.len(), 601 + 600 + 1);
+                for index in 0..=600 {
+                    assert_eq!(events[index], format!("text:text-{index:03}"));
+                }
+                for index in 0..600 {
+                    assert_eq!(
+                        events[601 + index],
+                        format!("move:{index}:{}", -(index as i16))
+                    );
+                }
                 assert_eq!(events.last().map(String::as_str), Some("return"));
             }
             drop(reader);

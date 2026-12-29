@@ -908,41 +908,7 @@ impl InputBackend for MacInputBackend {
     }
 
     fn send_hotkey(&self, keys: &[String]) -> Result<()> {
-        if keys.is_empty() {
-            bail!("empty hotkey list");
-        }
-        let mut flags: u64 = 0;
-        let mut main_key: Option<u16> = None;
-
-        for raw in keys {
-            let k = raw.trim().to_ascii_lowercase();
-            match k.as_str() {
-                "cmd" | "command" | "meta" | "super" | "mod" => {
-                    flags |= K_CG_EVENT_FLAG_MASK_COMMAND;
-                }
-                "ctrl" | "control" => {
-                    flags |= K_CG_EVENT_FLAG_MASK_CONTROL;
-                }
-                "alt" | "option" | "opt" => {
-                    flags |= K_CG_EVENT_FLAG_MASK_ALTERNATE;
-                }
-                "shift" => {
-                    flags |= K_CG_EVENT_FLAG_MASK_SHIFT;
-                }
-                other => {
-                    main_key = Some(
-                        mac_virtual_keycode(other)
-                            .ok_or_else(|| anyhow::anyhow!("unsupported macOS key: {}", other))?,
-                    );
-                }
-            }
-        }
-
-        let keycode = main_key.ok_or_else(|| anyhow::anyhow!("hotkey missing non-modifier key"))?;
-        // macOS WindowServer requires Fn + NumericPad flags on arrow keys for Mission Control / Spaces
-        if matches!(keycode, 0x7b..=0x7e) {
-            flags |= K_CG_EVENT_FLAG_MASK_NUMERIC_PAD | K_CG_EVENT_FLAG_MASK_SECONDARY_FN;
-        }
+        let (keycode, flags) = parse_hotkey(keys)?;
         unsafe {
             let down = CGEventCreateKeyboardEvent(std::ptr::null_mut(), keycode, true);
             if !down.is_null() {
@@ -962,47 +928,39 @@ impl InputBackend for MacInputBackend {
     }
 
     fn send_media(&self, command: &str) -> Result<()> {
-        match command.trim().to_ascii_lowercase().as_str() {
-            "volume_up" => post_nx_media_key(NX_KEYTYPE_SOUND_UP),
-            "volume_down" => post_nx_media_key(NX_KEYTYPE_SOUND_DOWN),
-            "mute" => post_nx_media_key(NX_KEYTYPE_MUTE),
-            "play_pause" => post_nx_media_key(NX_KEYTYPE_PLAY),
-            "next_track" | "next" => post_nx_media_key(NX_KEYTYPE_NEXT),
-            "prev_track" | "previous" | "prev" => post_nx_media_key(NX_KEYTYPE_PREVIOUS),
-            "brightness_up" => post_nx_media_key(NX_KEYTYPE_BRIGHTNESS_UP),
-            "brightness_down" => post_nx_media_key(NX_KEYTYPE_BRIGHTNESS_DOWN),
-            "input_source" => {
+        match parse_media(command)? {
+            MediaCommand::Hardware(key) => post_nx_media_key(key),
+            MediaCommand::InputSource => {
                 self.send_hotkey(&["ctrl".into(), "space".into()])?;
             }
-            "lock_screen" => {
+            MediaCommand::LockScreen => {
                 // Ctrl + Cmd + Q locks screen on macOS without requiring private frameworks
                 self.send_hotkey(&["ctrl".into(), "cmd".into(), "q".into()])?;
             }
-            "mission_control" => {
+            MediaCommand::MissionControl => {
                 let mut cmd = Command::new("open");
                 cmd.args(["-a", "Mission Control"]);
                 spawn_reaped(cmd)?;
             }
-            "app_expose" => {
+            MediaCommand::AppExpose => {
                 let mut cmd = Command::new("open");
                 cmd.args(["-a", "Mission Control", "--args", "2"]);
                 spawn_reaped(cmd)?;
             }
-            "show_desktop" => {
+            MediaCommand::ShowDesktop => {
                 let mut cmd = Command::new("open");
                 cmd.args(["-a", "Mission Control", "--args", "1"]);
                 spawn_reaped(cmd)?;
             }
-            "voice_input" => {
+            MediaCommand::VoiceInput => {
                 trigger_smart_voice_input();
             }
-            "voice_hold_down" => {
+            MediaCommand::VoiceHoldDown => {
                 trigger_voice_hold_down();
             }
-            "voice_hold_up" => {
+            MediaCommand::VoiceHoldUp => {
                 trigger_voice_hold_up();
             }
-            other => bail!("unsupported media command: {}", other),
         }
         Ok(())
     }
@@ -1051,6 +1009,82 @@ impl InputBackend for MacInputBackend {
             });
         Ok(AudioSwitchOutcome::Switched { device })
     }
+}
+
+pub(crate) fn parse_hotkey(keys: &[String]) -> Result<(u16, u64)> {
+    if keys.is_empty() {
+        bail!("empty hotkey list");
+    }
+    let mut flags: u64 = 0;
+    let mut main_key: Option<u16> = None;
+
+    for raw in keys {
+        let k = raw.trim().to_ascii_lowercase();
+        match k.as_str() {
+            "cmd" | "command" | "meta" | "super" | "mod" | "win" => {
+                flags |= K_CG_EVENT_FLAG_MASK_COMMAND;
+            }
+            "ctrl" | "control" => {
+                flags |= K_CG_EVENT_FLAG_MASK_CONTROL;
+            }
+            "alt" | "option" | "opt" => {
+                flags |= K_CG_EVENT_FLAG_MASK_ALTERNATE;
+            }
+            "shift" => {
+                flags |= K_CG_EVENT_FLAG_MASK_SHIFT;
+            }
+            other => {
+                if main_key.is_some() {
+                    bail!("hotkey needs exactly one non-modifier key");
+                }
+                main_key = Some(
+                    mac_virtual_keycode(other)
+                        .ok_or_else(|| anyhow::anyhow!("unsupported macOS key"))?,
+                );
+            }
+        }
+    }
+
+    let keycode = main_key.ok_or_else(|| anyhow::anyhow!("hotkey missing non-modifier key"))?;
+    // macOS WindowServer requires Fn + NumericPad flags on arrow keys for Mission Control / Spaces
+    if matches!(keycode, 0x7b..=0x7e) {
+        flags |= K_CG_EVENT_FLAG_MASK_NUMERIC_PAD | K_CG_EVENT_FLAG_MASK_SECONDARY_FN;
+    }
+    Ok((keycode, flags))
+}
+
+pub(crate) enum MediaCommand {
+    Hardware(i32),
+    InputSource,
+    LockScreen,
+    MissionControl,
+    AppExpose,
+    ShowDesktop,
+    VoiceInput,
+    VoiceHoldDown,
+    VoiceHoldUp,
+}
+
+pub(crate) fn parse_media(command: &str) -> Result<MediaCommand> {
+    Ok(match command.trim().to_ascii_lowercase().as_str() {
+        "volume_up" => MediaCommand::Hardware(NX_KEYTYPE_SOUND_UP),
+        "volume_down" => MediaCommand::Hardware(NX_KEYTYPE_SOUND_DOWN),
+        "mute" => MediaCommand::Hardware(NX_KEYTYPE_MUTE),
+        "play_pause" => MediaCommand::Hardware(NX_KEYTYPE_PLAY),
+        "next_track" | "next" => MediaCommand::Hardware(NX_KEYTYPE_NEXT),
+        "prev_track" | "previous" | "prev" => MediaCommand::Hardware(NX_KEYTYPE_PREVIOUS),
+        "brightness_up" => MediaCommand::Hardware(NX_KEYTYPE_BRIGHTNESS_UP),
+        "brightness_down" => MediaCommand::Hardware(NX_KEYTYPE_BRIGHTNESS_DOWN),
+        "input_source" => MediaCommand::InputSource,
+        "lock_screen" => MediaCommand::LockScreen,
+        "mission_control" => MediaCommand::MissionControl,
+        "app_expose" => MediaCommand::AppExpose,
+        "show_desktop" => MediaCommand::ShowDesktop,
+        "voice_input" => MediaCommand::VoiceInput,
+        "voice_hold_down" => MediaCommand::VoiceHoldDown,
+        "voice_hold_up" => MediaCommand::VoiceHoldUp,
+        _ => bail!("unsupported media command"),
+    })
 }
 
 fn mac_virtual_keycode(key: &str) -> Option<u16> {

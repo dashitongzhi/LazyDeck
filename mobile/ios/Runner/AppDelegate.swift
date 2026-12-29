@@ -289,18 +289,19 @@ final class SpeechChannelHandler: NSObject, FlutterStreamHandler {
     sessionToken &+= 1
     let requestToken = sessionToken
     SFSpeechRecognizer.requestAuthorization { [weak self] authStatus in
-      guard authStatus == .authorized else {
-        DispatchQueue.main.async { result(false) }
-        return
-      }
-      AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
-        DispatchQueue.main.async {
-          guard granted, let self, self.sessionToken == requestToken else {
-            result(false)
-            return
+      DispatchQueue.main.async {
+        guard authStatus == .authorized, let self, self.sessionToken == requestToken else {
+          result(false)
+          return
+        }
+        AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
+          DispatchQueue.main.async {
+            guard granted, let self, self.sessionToken == requestToken else {
+              result(false)
+              return
+            }
+            result(self.beginSession(localeId: localeId))
           }
-          let ok = self.beginSession(localeId: localeId)
-          result(ok)
         }
       }
     }
@@ -411,7 +412,8 @@ final class SpeechChannelHandler: NSObject, FlutterStreamHandler {
     recognitionRequest = nil
     sessionActive = false
     try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-    emit(["type": "stopped", "text": text, "cancelled": false])
+    // The method response owns this result. An extra event could arrive
+    // after the next recording has already started.
     completion(text)
   }
 

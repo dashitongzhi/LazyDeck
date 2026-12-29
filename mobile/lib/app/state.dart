@@ -77,8 +77,9 @@ class LazyDeckController extends ChangeNotifier {
   List<AudioInputDeviceModel> audioInputDevices = const [];
   bool isPhoneVoiceRecording = false;
   bool isMacVoiceActive = false;
-  bool get isVoiceActive =>
-      _phoneVoiceStarting || isPhoneVoiceRecording || isMacVoiceActive;
+  bool get _phoneVoiceActive =>
+      _phoneVoiceStarting || isPhoneVoiceRecording || _phoneVoiceStopping;
+  bool get isVoiceActive => _phoneVoiceActive || isMacVoiceActive;
   String phoneVoicePreview = '';
   StreamSubscription<dynamic>? _speechSub;
 
@@ -363,8 +364,9 @@ class LazyDeckController extends ChangeNotifier {
         if (type == 'partial' && isPhoneVoiceRecording) {
           phoneVoicePreview = ev['text'] as String? ?? '';
           notifyListeners();
-        } else if (type == 'stopped') {
-          final wasRecording = isPhoneVoiceRecording;
+        } else if (type == 'stopped' && isPhoneVoiceRecording) {
+          // Manual stops use the method result. Only automatic stops deliver
+          // text through the event channel.
           final cancelled = ev['cancelled'] == true;
           final finalText = ((ev['text'] as String?) ?? phoneVoicePreview)
               .trim();
@@ -372,7 +374,7 @@ class LazyDeckController extends ChangeNotifier {
           phoneVoicePreview = '';
           notifyListeners();
           // Preserve spoken text when iOS finishes an utterance automatically
-          if (wasRecording && !cancelled && finalText.isNotEmpty) {
+          if (!cancelled && finalText.isNotEmpty) {
             _deliverVoiceText(finalText);
           }
         }
@@ -410,15 +412,7 @@ class LazyDeckController extends ChangeNotifier {
     rawDevices ??= prefs.getString(_kSavedDevices);
     if (rawDevices != null && rawDevices.isNotEmpty) {
       try {
-        final list = (jsonDecode(rawDevices) as List<dynamic>)
-            .whereType<Map<String, dynamic>>()
-            .map(PairingInfo.fromJson)
-            .where(
-              (d) =>
-                  d.token.isNotEmpty && !forgotten.contains(_deviceId(d.token)),
-            )
-            .toList();
-        savedDevices = list;
+        savedDevices = _decodeDevices(rawDevices, forgotten);
         if (prefs.containsKey(_kSavedDevices) || forgotten.isNotEmpty) {
           await _persistDevices(prefs);
         }
@@ -442,6 +436,25 @@ class LazyDeckController extends ChangeNotifier {
   // when the Keychain is temporarily unavailable during deletion.
   static String _deviceId(String token) => computeHmacHex(token, 'device-id');
 
+  static List<PairingInfo> _decodeDevices(String raw, List<String> forgotten) {
+    final entries = jsonDecode(raw) as List;
+    final devices = <PairingInfo>[];
+    for (final entry in entries.whereType<Map<String, dynamic>>()) {
+      PairingInfo device;
+      try {
+        device = PairingInfo.fromJson(entry);
+      } catch (_) {
+        // A damaged entry must not hide the rest of the list on the next save.
+        continue;
+      }
+      if (device.token.isNotEmpty &&
+          !forgotten.contains(_deviceId(device.token))) {
+        devices.add(device);
+      }
+    }
+    return devices;
+  }
+
   bool _devicesReadFailed = false;
   Future<bool> _persistDevices(SharedPreferences prefs) async {
     if (_devicesReadFailed) {
@@ -451,15 +464,10 @@ class LazyDeckController extends ChangeNotifier {
         if (raw != null) {
           final forgotten = prefs.getStringList(_kForgottenDevices) ?? const [];
           final known = savedDevices.map((d) => d.token).toSet();
-          final restored = (jsonDecode(raw) as List)
-              .whereType<Map<String, dynamic>>()
-              .map(PairingInfo.fromJson)
-              .where(
-                (d) =>
-                    d.token.isNotEmpty &&
-                    !forgotten.contains(_deviceId(d.token)) &&
-                    known.add(d.token),
-              );
+          final restored = _decodeDevices(
+            raw,
+            forgotten,
+          ).where((device) => known.add(device.token));
           savedDevices = [...savedDevices, ...restored];
         }
         _devicesReadFailed = false;
@@ -808,12 +816,14 @@ class LazyDeckController extends ChangeNotifier {
   int _voiceGeneration = 0;
   bool _phoneVoiceStarting = false;
   bool _phoneVoicePendingStop = false;
+  bool _phoneVoiceStopping = false;
 
   Future<void> _togglePhoneMicVoice() async {
     if (defaultTargetPlatform != TargetPlatform.iOS) {
       _emitToast('手机麦克风原生转写当前支持 iOS', isError: true);
       return;
     }
+    if (_phoneVoiceStopping) return;
     if (_phoneVoiceStarting) {
       _phoneVoicePendingStop = true;
       return;
@@ -841,14 +851,19 @@ class LazyDeckController extends ChangeNotifier {
       }
       isPhoneVoiceRecording = false;
       _phoneVoicePendingStop = false;
+      // iOS can still be finalizing the utterance when the app is paused.
+      _phoneVoiceStopping = true;
       final previewFallback = phoneVoicePreview;
       phoneVoicePreview = '';
       notifyListeners();
       final text = await _speechMethod.invokeMethod<String>('stop') ?? '';
       if (generation != _voiceGeneration) return;
+      _phoneVoiceStopping = false;
       final trimmed = (text.trim().isNotEmpty ? text : previewFallback).trim();
       if (trimmed.isNotEmpty && trimmed != '正在聆听…再点一次发送') {
         _deliverVoiceText(trimmed);
+      } else {
+        notifyListeners();
       }
     } on Exception {
       if (generation != _voiceGeneration) return;
@@ -933,20 +948,20 @@ class LazyDeckController extends ChangeNotifier {
     _voiceGeneration++;
     _voiceHoldStartedAt = null;
     isMacVoiceActive = false;
-    if (defaultTargetPlatform == TargetPlatform.iOS &&
-        (isPhoneVoiceRecording || _phoneVoiceStarting)) {
+    if (defaultTargetPlatform == TargetPlatform.iOS && _phoneVoiceActive) {
       unawaited(
         _speechMethod.invokeMethod<String>('cancel').catchError((_) => ''),
       );
     }
     _phoneVoiceStarting = false;
     _phoneVoicePendingStop = false;
+    _phoneVoiceStopping = false;
     isPhoneVoiceRecording = false;
     phoneVoicePreview = '';
   }
 
   Future<void> cancelPhoneMicVoice() async {
-    if (!isPhoneVoiceRecording && !_phoneVoiceStarting) return;
+    if (!_phoneVoiceActive) return;
     _discardVoice();
     _emitToast('已取消语音输入');
   }

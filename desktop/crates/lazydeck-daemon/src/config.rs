@@ -422,9 +422,7 @@ fn validate_action(action: &ActionSpec, depth: usize) -> Result<()> {
         ActionSpec::OpenUrl { url } => {
             anyhow::ensure!(!url.trim().is_empty(), "url cannot be empty")
         }
-        ActionSpec::Hotkey { keys } => {
-            anyhow::ensure!(!keys.is_empty(), "hotkey needs at least one key")
-        }
+        ActionSpec::Hotkey { keys } => lazydeck_input::validate_hotkey(keys)?,
         ActionSpec::Shell {
             macos,
             windows,
@@ -435,9 +433,7 @@ fn validate_action(action: &ActionSpec, depth: usize) -> Result<()> {
                 .any(|v| v.as_deref().is_some_and(|s| !s.trim().is_empty())),
             "shell needs a command"
         ),
-        ActionSpec::Media { command } => {
-            anyhow::ensure!(!command.trim().is_empty(), "media command cannot be empty")
-        }
+        ActionSpec::Media { command } => lazydeck_input::validate_media(command)?,
         ActionSpec::Sequence { steps } => {
             anyhow::ensure!(!steps.is_empty(), "sequence needs at least one step");
             anyhow::ensure!(steps.len() <= 32, "sequence has too many steps (max 32)");
@@ -659,6 +655,33 @@ mod tests {
         assert!(validate_config(&cfg).is_err());
         cfg.auth.token = "a".repeat(64);
         assert!(validate_config(&cfg).is_ok());
+    }
+
+    #[test]
+    fn rejects_blank_keys_in_nested_hotkeys() {
+        let invalid = ActionSpec::Sequence {
+            steps: vec![ActionSpec::Hotkey {
+                keys: vec!["mod".into(), "  ".into()],
+            }],
+        };
+        assert!(validate_action(&invalid, 0).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_shortcuts_must_resolve_without_posting_input() {
+        let hotkey = |keys: &[&str]| ActionSpec::Hotkey {
+            keys: keys.iter().map(|s| s.to_string()).collect(),
+        };
+        for keys in [&["cmd", "shift"][..], &["mod", "typo"], &["mod", "k", "r"]] {
+            assert!(validate_action(&hotkey(keys), 0).is_err());
+        }
+        assert!(validate_action(&hotkey(&[" Mod ", "Shift", "["]), 0).is_ok());
+        let media = |command: &str| ActionSpec::Media {
+            command: command.into(),
+        };
+        assert!(validate_action(&media("next_trak"), 0).is_err());
+        assert!(validate_action(&media(" NEXT "), 0).is_ok());
     }
 
     #[test]
