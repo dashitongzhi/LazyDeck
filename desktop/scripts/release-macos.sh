@@ -5,7 +5,19 @@ out="$PWD/../dist/macos"
 app="$out/LazyDeck.app"
 bin="$app/Contents/MacOS"
 res="$app/Contents/Resources"
-icon_src="$PWD/../assets/icon/lazydeck-icon-b-1024.png"
+icon_style="${LAZYDECK_ICON:-silver}"
+case "$icon_style" in
+    silver|spaceblack|classic)
+        icon_src="$PWD/../assets/icon/apple-spec/lazydeck-${icon_style}-macos-1024.png"
+        ;;
+    *)
+        echo "Unsupported LAZYDECK_ICON='$icon_style' (expected silver|spaceblack|classic)" >&2
+        exit 1
+        ;;
+esac
+if [ ! -f "$icon_src" ]; then
+    icon_src="$PWD/../assets/icon/lazydeck-icon-b-1024.png"
+fi
 
 cargo build --locked --release --target-dir target -p lazydeck-daemon
 mkdir -p "$bin" "$res"

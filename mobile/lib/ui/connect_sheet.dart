@@ -243,6 +243,35 @@ class _ConnectSheetState extends State<ConnectSheet> {
               ],
             ),
             const SizedBox(height: 14),
+            _sectionTitle('应用图标'),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                _appIconChip(
+                  AppIconChoice.silver,
+                  '经典银',
+                  'assets/icons/icon-preview-silver.png',
+                ),
+                const SizedBox(width: 8),
+                _appIconChip(
+                  AppIconChoice.spaceBlack,
+                  '深空黑',
+                  'assets/icons/icon-preview-spaceblack.png',
+                ),
+                const SizedBox(width: 8),
+                _appIconChip(
+                  AppIconChoice.classic,
+                  '原版圆环',
+                  'assets/icons/icon-preview-classic.png',
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '默认「经典银」随 iOS 深色 / 色调模式自动切换，切换后由系统更新桌面图标。',
+              style: TextStyle(color: LazyDeckColors.textSecondary, fontSize: 11.5),
+            ),
+            const SizedBox(height: 14),
             // Dual-mode voice input source (Mac mic with CoreAudio device picker vs iPhone mic)
             _sectionTitle('语音输入来源（自动兼容当前输入法）'),
             const SizedBox(height: 8),
@@ -561,6 +590,82 @@ class _ConnectSheetState extends State<ConnectSheet> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _appIconChip(AppIconChoice choice, String label, String assetPath) {
+    final active = widget.controller.appIcon == choice;
+    return Expanded(
+      child: Semantics(
+        button: true,
+        selected: active,
+        child: GestureDetector(
+          onTap: () async {
+            HapticFeedback.selectionClick();
+            await widget.controller.setAppIcon(choice);
+            if (mounted) setState(() {});
+          },
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 140),
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
+            decoration: BoxDecoration(
+              color: active
+                  ? LazyDeckColors.appleBlue.withValues(alpha: 0.14)
+                  : LazyDeckColors.bgCanvas.withValues(alpha: 0.5),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: active
+                    ? LazyDeckColors.appleBlue.withValues(alpha: 0.75)
+                    : LazyDeckColors.borderSubtle,
+              ),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 44,
+                  height: 44,
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: LazyDeckColors.borderStrong.withValues(alpha: 0.7),
+                      width: 0.8,
+                    ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: 0.16),
+                        blurRadius: 6,
+                        offset: const Offset(0, 2),
+                      ),
+                    ],
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(9.2),
+                    child: Image.asset(
+                      assetPath,
+                      fit: BoxFit.cover,
+                      filterQuality: FilterQuality.medium,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 7),
+                Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: active
+                        ? LazyDeckColors.appleBlue
+                        : LazyDeckColors.textPrimary,
+                    fontSize: 11.5,
+                    fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }

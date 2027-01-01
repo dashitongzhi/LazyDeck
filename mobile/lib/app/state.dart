@@ -15,12 +15,17 @@ enum VoiceInputSource { macMic, phoneMic }
 
 enum VoiceTriggerMode { tapToggle, holdToggle, holdKey }
 
+enum AppIconChoice { silver, spaceBlack, classic }
+
 class LazyDeckController extends ChangeNotifier {
   static const MethodChannel _speechMethod = MethodChannel(
     'com.kral.lazydeck/speech',
   );
   static const EventChannel _speechEvents = EventChannel(
     'com.kral.lazydeck/speech_events',
+  );
+  static const MethodChannel _appIconMethod = MethodChannel(
+    'com.kral.lazydeck/app_icon',
   );
 
   static const _kHost = 'cp_host';
@@ -34,6 +39,7 @@ class LazyDeckController extends ChangeNotifier {
   static const _kNaturalScroll = 'cp_natural_scroll';
   static const _kDeckSplitRatio = 'cp_deck_split_ratio';
   static const _kFinish = 'cp_finish_v1';
+  static const _kAppIcon = 'cp_app_icon_v1';
   static const _kVoiceSource = 'cp_voice_source_v1';
   static const _kVoiceTriggerMode = 'cp_voice_trigger_mode_v1';
   static const _kMacAudioInput = 'cp_mac_audio_input_v1';
@@ -68,6 +74,7 @@ class LazyDeckController extends ChangeNotifier {
       0.54; // 0.30..0.72 draggable split between keyboard & trackpad
   double measuredImeHeight = 346.0;
   LazyDeckFinish finish = LazyDeckFinish.spaceBlack;
+  AppIconChoice appIcon = AppIconChoice.silver;
   VoiceInputSource voiceSource = VoiceInputSource.macMic;
   VoiceTriggerMode voiceTriggerMode = VoiceTriggerMode.tapToggle;
   DateTime? _voiceHoldStartedAt;
@@ -345,6 +352,8 @@ class LazyDeckController extends ChangeNotifier {
       _ => LazyDeckFinish.system,
     };
     LazyDeckColors.applyFinish(finish);
+    final iconName = prefs.getString(_kAppIcon) ?? 'silver';
+    appIcon = _parseAppIcon(iconName);
     final vs = prefs.getString(_kVoiceSource) ?? 'macMic';
     voiceSource = vs == 'phoneMic'
         ? VoiceInputSource.phoneMic
@@ -358,6 +367,7 @@ class LazyDeckController extends ChangeNotifier {
     selectedMacAudioInput = prefs.getString(_kMacAudioInput) ?? 'system';
 
     if (defaultTargetPlatform == TargetPlatform.iOS) {
+      unawaited(_syncAppIconFromPlatform());
       _speechSub = _speechEvents.receiveBroadcastStream().listen((dynamic ev) {
         if (ev is! Map) return;
         final type = ev['type'] as String? ?? '';
@@ -726,6 +736,59 @@ class LazyDeckController extends ChangeNotifier {
       LazyDeckFinish.spaceBlack => 'spaceBlack',
     };
     await prefs.setString(_kFinish, raw);
+  }
+
+  static AppIconChoice _parseAppIcon(String? raw) => switch (raw) {
+        'spaceBlack' => AppIconChoice.spaceBlack,
+        'classic' => AppIconChoice.classic,
+        _ => AppIconChoice.silver,
+      };
+
+  static String _appIconKey(AppIconChoice choice) => switch (choice) {
+        AppIconChoice.silver => 'silver',
+        AppIconChoice.spaceBlack => 'spaceBlack',
+        AppIconChoice.classic => 'classic',
+      };
+
+  Future<void> _syncAppIconFromPlatform() async {
+    try {
+      final raw = await _appIconMethod.invokeMethod<String>('getCurrentIcon');
+      final resolved = _parseAppIcon(raw);
+      if (resolved != appIcon) {
+        appIcon = resolved;
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString(_kAppIcon, _appIconKey(resolved));
+        notifyListeners();
+      }
+    } on MissingPluginException {
+      // Non-iOS or test environment without native channel registration.
+    } on PlatformException {
+      // Keep locally saved choice if the system cannot be queried.
+    }
+  }
+
+  Future<bool> setAppIcon(AppIconChoice next) async {
+    if (appIcon == next) return true;
+    final previous = appIcon;
+    appIcon = next;
+    notifyListeners();
+    try {
+      if (defaultTargetPlatform == TargetPlatform.iOS) {
+        await _appIconMethod.invokeMethod<bool>('setIcon', _appIconKey(next));
+      }
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_kAppIcon, _appIconKey(next));
+      return true;
+    } on MissingPluginException {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_kAppIcon, _appIconKey(next));
+      return true;
+    } on PlatformException catch (e) {
+      appIcon = previous;
+      _emitToast(e.message ?? '切换应用图标失败', isError: true);
+      notifyListeners();
+      return false;
+    }
   }
 
   void onPlatformBrightnessChanged() {

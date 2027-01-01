@@ -1,4 +1,6 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lazydeck/app/state.dart';
 import 'package:lazydeck/protocol/models.dart';
@@ -108,4 +110,46 @@ void main() {
     expect(controller.savedDevices, isEmpty);
     expect(find.textContaining('不能相同'), findsOneWidget);
   });
+
+  testWidgets('app icon selector switches choices and rolls back on failure', (
+    tester,
+  ) async {
+    const channel = MethodChannel('com.kral.lazydeck/app_icon');
+    final calls = <String>[];
+    var failNext = false;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'getCurrentIcon') return 'silver';
+          if (call.method == 'setIcon') {
+            calls.add(call.arguments as String);
+            if (failNext) {
+              throw PlatformException(
+                code: 'SET_ICON_FAILED',
+                message: '系统暂不允许切换',
+              );
+            }
+            return true;
+          }
+          return null;
+        });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    final controller = await showSheet(tester);
+    expect(controller.appIcon, AppIconChoice.silver);
+    expect(find.text('应用图标'), findsOneWidget);
+    expect(find.text('原版圆环'), findsOneWidget);
+
+    await tester.tap(find.text('原版圆环'));
+    await tester.pumpAndSettle();
+    expect(controller.appIcon, AppIconChoice.classic);
+
+    failNext = true;
+    await controller.setAppIcon(AppIconChoice.spaceBlack);
+    await tester.pumpAndSettle();
+    expect(controller.appIcon, AppIconChoice.classic);
+    expect(calls, contains('spaceBlack'));
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 }

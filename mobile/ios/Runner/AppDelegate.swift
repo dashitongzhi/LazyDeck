@@ -9,6 +9,7 @@ import UIKit
   private var awdlPlugin: AwdlChannelHandler?
   private var speechPlugin: SpeechChannelHandler?
   private var keyboardPlugin: NativeKeyboardHandler?
+  private var appIconPlugin: AppIconChannelHandler?
 
   override func application(
     _ application: UIApplication,
@@ -32,6 +33,10 @@ import UIKit
     let kbd = NativeKeyboardHandler()
     kbd.register(with: messenger)
     self.keyboardPlugin = kbd
+
+    let appIcon = AppIconChannelHandler()
+    appIcon.register(with: messenger)
+    self.appIconPlugin = appIcon
   }
 }
 
@@ -1269,6 +1274,72 @@ final class NativeKeyboardHandler: NSObject, FlutterStreamHandler, UITextFieldDe
   private func emit(_ payload: [String: Any]) {
     DispatchQueue.main.async { [weak self] in
       self?.eventSink?(payload)
+    }
+  }
+}
+
+/// Switches between the primary Apple-spec Classic Silver icon (auto Dark/Tinted)
+/// and bundled alternate icons (`AppIconSpaceBlack`, `AppIconClassic`).
+final class AppIconChannelHandler {
+  func register(with messenger: FlutterBinaryMessenger) {
+    let channel = FlutterMethodChannel(
+      name: "com.kral.lazydeck/app_icon",
+      binaryMessenger: messenger
+    )
+    channel.setMethodCallHandler { call, result in
+      switch call.method {
+      case "getCurrentIcon":
+        DispatchQueue.main.async {
+          let current: String
+          switch UIApplication.shared.alternateIconName {
+          case "AppIconSpaceBlack":
+            current = "spaceBlack"
+          case "AppIconClassic":
+            current = "classic"
+          default:
+            current = "silver"
+          }
+          result(current)
+        }
+      case "setIcon":
+        guard let choice = call.arguments as? String else {
+          result(FlutterError(code: "INVALID_ARGS", message: "缺少图标标识", details: nil))
+          return
+        }
+        let targetName: String?
+        switch choice {
+        case "silver":
+          targetName = nil
+        case "spaceBlack":
+          targetName = "AppIconSpaceBlack"
+        case "classic":
+          targetName = "AppIconClassic"
+        default:
+          result(FlutterError(code: "UNKNOWN_ICON", message: "未知图标选项：\(choice)", details: nil))
+          return
+        }
+        DispatchQueue.main.async {
+          guard UIApplication.shared.supportsAlternateIcons else {
+            result(FlutterError(code: "UNSUPPORTED", message: "当前设备不支持切换应用图标", details: nil))
+            return
+          }
+          if UIApplication.shared.alternateIconName == targetName {
+            result(true)
+            return
+          }
+          UIApplication.shared.setAlternateIconName(targetName) { error in
+            DispatchQueue.main.async {
+              if let error {
+                result(FlutterError(code: "SET_ICON_FAILED", message: error.localizedDescription, details: nil))
+              } else {
+                result(true)
+              }
+            }
+          }
+        }
+      default:
+        result(FlutterMethodNotImplemented)
+      }
     }
   }
 }
